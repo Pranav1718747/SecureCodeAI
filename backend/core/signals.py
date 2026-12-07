@@ -23,7 +23,8 @@ def notify_scan_update(sender, instance, created, **kwargs):
                     'data': {
                         'id': str(instance.id),
                         'status': instance.status,
-                        'total_vulnerabilities': instance.total_vulnerabilities
+                        'total_vulnerabilities': instance.total_vulnerabilities,
+                        'error_message': instance.error_message,
                     }
                 }
             )

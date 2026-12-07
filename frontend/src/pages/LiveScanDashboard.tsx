@@ -19,6 +19,7 @@ export const LiveScanDashboard: React.FC = () => {
     currentFile,
     currentFolder,
     currentScanner,
+    errorMessage,
     vulnerabilities,
   } = useLiveScan();
 
@@ -26,6 +27,12 @@ export const LiveScanDashboard: React.FC = () => {
     <div className="min-h-screen bg-[#070B16] text-[#F8FAFC] font-sans antialiased selection:bg-[#18E6A8]/20 selection:text-[#18E6A8]">
       <div className="max-w-[1600px] mx-auto px-6 sm:px-8 py-8 space-y-8 animate-in fade-in duration-500">
         <ProgressHeader />
+
+        {status === 'FAILED' && (
+          <div className="bg-[#F05B68]/10 border border-[#F05B68]/30 rounded-2xl p-4 text-xs font-mono text-[#F05B68]">
+            <strong>Scan Failed:</strong> {errorMessage || 'AI analysis failed during execution. Cleanup completed.'}
+          </div>
+        )}
 
         {/* Overall Scan Progress Card */}
         <motion.div
@@ -41,7 +48,7 @@ export const LiveScanDashboard: React.FC = () => {
                 Overall Scan Progress
               </h2>
               <p className="text-xs text-[#94A3B8] font-mono mt-1">
-                {status === 'FAILED' ? 'Scan Failed' : currentScanner || 'AST Static Scanner'}
+                {status === 'FAILED' ? (errorMessage || 'Scan Failed') : currentScanner || 'AST Static Scanner'}
               </p>
             </div>
             <div className="text-3xl font-black font-mono text-[#18E6A8] tracking-tight">
@@ -68,7 +75,7 @@ export const LiveScanDashboard: React.FC = () => {
             </div>
           </div>
           <div className="lg:col-span-1 min-h-[480px]">
-            <StageTimeline currentStage={stage} status={status} />
+            <StageTimeline currentStage={stage} status={status} errorMessage={errorMessage} />
           </div>
         </div>
       </div>

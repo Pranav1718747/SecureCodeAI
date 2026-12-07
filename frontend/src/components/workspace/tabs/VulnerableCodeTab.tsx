@@ -3,6 +3,7 @@ import { Prism as SyntaxHighlighter } from 'react-syntax-highlighter';
 import { vscDarkPlus } from 'react-syntax-highlighter/dist/esm/styles/prism';
 import { FileCode, Download, Copy, Maximize2, Loader2 } from 'lucide-react';
 import { useState, useEffect } from 'react';
+import { redactSecrets } from '../../../utils/redact';
 
 interface VulnerableCodeTabProps {
   vuln: Vulnerability;
@@ -24,7 +25,7 @@ export const VulnerableCodeTab = ({ vuln }: VulnerableCodeTabProps) => {
   const endLine = vuln.line_end || line;
   const startLine = vuln.context_line_start || Math.max(1, line - 10);
 
-  const displayCode = vuln.code_context || vuln.snippet || 'No code snippet available.';
+  const displayCode = redactSecrets(vuln.code_context || vuln.snippet) || 'No code snippet available.';
   const language = vuln.language || 'python';
 
   return (

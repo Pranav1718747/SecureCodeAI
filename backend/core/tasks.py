@@ -5,6 +5,7 @@ import io
 import logging
 from datetime import timedelta
 from celery import shared_task
+from celery.exceptions import SoftTimeLimitExceeded
 from django.utils import timezone
 from core.models import Scan, Vulnerability, ZipUpload, Patch, AuditLog
 from core.services.orchestrator import ScanOrchestrationService
@@ -25,16 +26,25 @@ logger = logging.getLogger(__name__)
 # 1. Scanning & Analysis Tasks
 # ---------------------------------------------------------------------------
 
-@shared_task
-def execute_langgraph_scan(scan_id):
+@shared_task(bind=True, soft_time_limit=240, time_limit=300)
+def execute_langgraph_scan(self, scan_id):
     """Orchestrates end-to-end repository security scanning and AI analysis."""
     vcs = GitProvider()
     notifier = WebSocketNotifier()
     scanner = FileScannerService()
     ai_orchestrator = ScanOrchestrator()
-    
+
     service = ScanOrchestrationService(vcs, notifier, scanner, ai_orchestrator)
-    service.execute_scan(scan_id)
+    try:
+        service.execute_scan(scan_id)
+    except SoftTimeLimitExceeded:
+        logger.error(f"Scan {scan_id} exceeded Celery soft time limit.")
+        notifier.publish_progress(scan_id, "Cleaning Up", 95)
+        Scan.objects.filter(id=scan_id).update(
+            status='FAILED',
+            completed_at=timezone.now(),
+            error_message='AI Analysis timed out before completion. Please retry or scan a smaller branch.',
+        )
 
 
 @shared_task

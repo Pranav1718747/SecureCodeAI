@@ -81,7 +81,9 @@ class ScanOrchestrator:
             WorkflowState: Final state object containing scan plan, findings, and knowledge.
         """
         logger.info("orchestrator.run_scan.started", repository_id=str(state.repository_id))
-        final_state_dict = self.graph.invoke(state)
+        # Ensure recursion_limit accommodates repos with many 3-file batches
+        recursion_limit = max(60, len(state.file_tree) + 25)
+        final_state_dict = self.graph.invoke(state, config={"recursion_limit": recursion_limit})
 
         # Re-parse dictionary response back into WorkflowState Pydantic object if needed
         if isinstance(final_state_dict, dict):

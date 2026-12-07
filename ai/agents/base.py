@@ -13,6 +13,7 @@ from typing import Type, TypeVar, Any, Optional
 
 import structlog
 from pydantic import BaseModel, ValidationError
+from ai.utils.redaction import redact_secrets
 
 logger = structlog.get_logger(__name__)
 
@@ -69,15 +70,40 @@ def _is_retryable(exc: Exception) -> bool:
     return True
 
 
+def _classify_error(exc: Exception) -> tuple[str, str]:
+    """Classify an LLM exception into (error_code, safe_human_message)."""
+    exc_name = type(exc).__name__
+    status_code = getattr(exc, "status_code", None)
+    safe_err = redact_secrets(str(exc))
+
+    if isinstance(exc, ValueError) and "GROQ_API_KEY" in safe_err:
+        return "MISSING_API_KEY", "GROQ_API_KEY is missing or not configured."
+    if exc_name == "AuthenticationError" or status_code == 401:
+        return "INVALID_API_KEY", "Groq API authentication failed (invalid GROQ_API_KEY)."
+    if exc_name == "RateLimitError" or status_code == 429:
+        return "RATE_LIMIT", "Groq API rate limit exceeded. Retrying or falling back."
+    if exc_name == "APITimeoutError" or isinstance(exc, TimeoutError):
+        return "TIMEOUT", "Groq API request timed out."
+    if exc_name == "APIConnectionError" or isinstance(exc, ConnectionError):
+        return "CONNECTION_ERROR", "Unable to reach Groq API due to a network/connection error."
+    if isinstance(exc, (json.JSONDecodeError, ValidationError)):
+        return "MALFORMED_RESPONSE", "Model returned malformed or schema-invalid JSON output."
+    if exc_name == "BadRequestError" or status_code in (400, 413):
+        return "BAD_REQUEST", f"Groq API rejected request: {safe_err[:200]}"
+    return "API_ERROR", safe_err[:250] or exc_name
+
+
 class AgentInvocationError(Exception):
     """Raised when an agent invocation fails after retries."""
 
     def __init__(self, message: str, original_exception: Optional[Exception] = None,
-                 retry_count: int = 0, is_retryable_failure: bool = True):
-        super().__init__(message)
+                 retry_count: int = 0, is_retryable_failure: bool = True,
+                 error_code: str = "API_ERROR"):
+        super().__init__(redact_secrets(message))
         self.original_exception = original_exception
         self.retry_count = retry_count
         self.is_retryable_failure = is_retryable_failure
+        self.error_code = error_code
 
 
 class BaseAgent(ABC):
@@ -89,6 +115,7 @@ class BaseAgent(ABC):
         temperature: float = 0.0,
         region_name: str = None,  # Kept for backward compatibility
         max_tokens: int = 4096,
+        timeout: float = None,
     ) -> None:
         """Initialize BaseAgent with Groq parameters.
 
@@ -97,34 +124,36 @@ class BaseAgent(ABC):
             temperature: Sampling temperature (0.0 for deterministic reasoning).
             region_name: Kept for compatibility.
             max_tokens: Maximum tokens in response.
+            timeout: Explicit HTTP request timeout in seconds.
         """
         import os
         self.model_id = model_id or os.environ.get("LLM_MODEL_ID", "llama-3.1-8b-instant")
         self.region_name = region_name or os.environ.get("AWS_REGION_NAME", "us-east-1")
         self.temperature = temperature
         self.max_tokens = max_tokens
+        self.timeout = float(timeout if timeout is not None else os.environ.get("LLM_REQUEST_TIMEOUT_SECONDS", "25.0"))
         self._groq_client: Any = None
 
     @property
     def client(self) -> Any:
-        """Lazy load Groq client."""
+        """Lazy load Groq client with explicit timeout and disabled hidden SDK retries."""
         if self._groq_client is None:
             import os
             from groq import Groq
 
-            api_key = os.environ.get("GROQ_API_KEY")
+            api_key = os.environ.get("GROQ_API_KEY", "").strip()
             if not api_key:
                 raise ValueError("GROQ_API_KEY environment variable is missing.")
 
-            self._groq_client = Groq(api_key=api_key)
+            self._groq_client = Groq(api_key=api_key, timeout=self.timeout, max_retries=0)
         return self._groq_client
 
     def invoke(
         self,
         prompt: str,
         response_schema: Type[T],
-        max_retries: int = 3,
-        backoff_factor: float = 2.0,
+        max_retries: int = 2,
+        backoff_factor: float = 1.5,
     ) -> T:
         """Invoke LLM with prompt and parse structured output into Pydantic model.
 
@@ -152,8 +181,8 @@ class BaseAgent(ABC):
         self,
         prompt: str,
         response_schema: Type[T],
-        max_retries: int = 3,
-        backoff_factor: float = 2.0,
+        max_retries: int = 2,
+        backoff_factor: float = 1.5,
     ) -> tuple[T, dict]:
         """Invoke LLM and return (parsed_result, metadata).
 
@@ -189,10 +218,13 @@ class BaseAgent(ABC):
                     ],
                     temperature=self.temperature,
                     max_tokens=self.max_tokens,
-                    response_format={"type": "json_object"}
+                    response_format={"type": "json_object"},
+                    timeout=self.timeout,
                 )
 
                 completion_text = response.choices[0].message.content
+                if not completion_text:
+                    raise ValueError("Empty completion returned by LLM.")
                 parsed_result = self._parse_response(
                     completion_text, response_schema
                 )
@@ -226,48 +258,57 @@ class BaseAgent(ABC):
             except Exception as e:
                 last_exception = e
                 latency_ms = round((time.monotonic() - attempt_start) * 1000)
+                error_code, safe_msg = _classify_error(e)
 
                 # Non-retryable: fail immediately
                 if not _is_retryable(e):
                     log.error(
                         "agent_invocation.non_retryable_error",
                         attempt=attempt,
-                        error=str(e),
+                        error_code=error_code,
+                        error=safe_msg,
                         error_type=type(e).__name__,
                         latency_ms=latency_ms,
                     )
                     raise AgentInvocationError(
-                        f"Agent {self.__class__.__name__} hit non-retryable error: {e}",
+                        f"Agent {self.__class__.__name__} hit non-retryable error ({error_code}): {safe_msg}",
                         original_exception=e,
                         retry_count=attempt - 1,
                         is_retryable_failure=False,
+                        error_code=error_code,
                     ) from e
 
                 # Retryable: log and backoff
+                sleep_delay = min(delay, 5.0)
                 log.warning(
                     "agent_invocation.retryable_error",
                     attempt=attempt,
-                    error=str(e),
+                    error_code=error_code,
+                    error=safe_msg,
                     error_type=type(e).__name__,
-                    next_retry_delay=delay if attempt < max_retries else None,
+                    next_retry_delay=sleep_delay if attempt < max_retries else None,
                     latency_ms=latency_ms,
                 )
 
             if attempt < max_retries:
-                time.sleep(delay)
+                time.sleep(sleep_delay)
                 delay *= backoff_factor
 
         total_latency = round((time.monotonic() - start_time) * 1000)
+        final_code, final_msg = _classify_error(last_exception) if last_exception else ("API_ERROR", "Unknown error")
         log.error(
             "agent_invocation.failed_all_retries",
             max_retries=max_retries,
+            error_code=final_code,
+            error=final_msg,
             total_latency_ms=total_latency,
         )
         raise AgentInvocationError(
-            f"Agent {self.__class__.__name__} failed after {max_retries} retries.",
+            f"Agent {self.__class__.__name__} failed after {max_retries} retries ({final_code}): {final_msg}",
             original_exception=last_exception,
             retry_count=attempts_made,
             is_retryable_failure=True,
+            error_code=final_code,
         )
 
     def _parse_response(

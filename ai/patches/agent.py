@@ -8,6 +8,7 @@ import structlog
 from pydantic import BaseModel, Field
 
 from ai.agents.base import BaseAgent, AgentInvocationError
+from ai.utils.redaction import redact_secrets
 
 logger = structlog.get_logger(__name__)
 
@@ -69,7 +70,7 @@ You MUST NEVER rewrite unrelated code. Keep the patch minimal and surgical. You 
 
 ### Actual Repository Code Context (Around Line {line_number})
 ```
-{code_context}
+{redact_secrets(code_context)}
 ```
 
 Generate a secure replacement for the vulnerable lines, and provide a unified Git diff. 
@@ -87,9 +88,11 @@ Output your response as structured JSON matching the provided schema exactly.
             )
             return response, {**metadata, "status": "success", "source": "groq"}
         except AgentInvocationError as e:
+            safe_err = redact_secrets(str(e))
             logger.warning(
                 "patch_agent.generate_patch.llm_failed_falling_back_to_mock", 
-                error=str(e),
+                error_code=e.error_code,
+                error=safe_err,
                 retry_count=e.retry_count,
             )
             # Fallback mock matching new schema
@@ -109,7 +112,7 @@ Output your response as structured JSON matching the provided schema exactly.
             return fallback, {
                 "status": "fallback",
                 "source": "deterministic",
-                "reason": f"Groq unavailable after {e.retry_count} retries: {e}",
+                "reason": f"Groq unavailable ({e.error_code}) after {e.retry_count} retries: {safe_err}",
                 "retry_count": e.retry_count,
             }
 

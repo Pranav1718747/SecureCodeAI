@@ -13,8 +13,12 @@ from ai.agents.state import WorkflowState, AgentError
 from ai.security.schemas import Finding, SecurityAnalysisResult
 from ai.security.detectors import scan_file_heuristics
 from ai.prompts.security_prompts import SECURITY_SYSTEM_PROMPT, SECURITY_BATCH_PROMPT
+from ai.utils.redaction import redact_secrets
 
 logger = structlog.get_logger(__name__)
+
+# Cap per-file prompt characters so batched requests fit safely within Groq TPM & 512MB limits
+MAX_BATCH_FILE_CHARS = 4000
 
 
 class SecurityAgent(BaseAgent):
@@ -31,9 +35,10 @@ class SecurityAgent(BaseAgent):
             model_id=model_id,
             temperature=temperature,
             region_name=region_name,
-            max_tokens=8000,
+            max_tokens=2048,
         )
         self.confidence_threshold = confidence_threshold
+        self.last_error: Optional[dict[str, Any]] = None
 
     def analyze_file_content(
         self, file_path: str, content: str, knowledge_context: Optional[str] = None
@@ -62,15 +67,24 @@ class SecurityAgent(BaseAgent):
             file_path=file_path,
             language=language,
             knowledge_context=knowledge_context or "No additional context.",
-            source_code=content
+            source_code=redact_secrets(content[:MAX_BATCH_FILE_CHARS])
         )
         
+        self.last_error = None
         try:
             llm_result = self.invoke(prompt=prompt, response_schema=SecurityAnalysisResult)
             if llm_result and hasattr(llm_result, "findings"):
                 findings.extend(llm_result.findings)
+        except AgentInvocationError as e:
+            self.last_error = {
+                "code": e.error_code,
+                "message": redact_secrets(str(e)),
+                "fatal": e.error_code in ("MISSING_API_KEY", "INVALID_API_KEY"),
+            }
+            logger.warning("security_agent.analyze_file.llm_failed", file_path=file_path, error_code=e.error_code, error=redact_secrets(str(e)))
         except Exception as e:
-            logger.warning("security_agent.analyze_file.llm_failed", file_path=file_path, error=str(e))
+            self.last_error = {"code": "API_ERROR", "message": redact_secrets(str(e)), "fatal": False}
+            logger.warning("security_agent.analyze_file.llm_failed", file_path=file_path, error=redact_secrets(str(e)))
 
         # 3. Filter findings below confidence threshold
         valid_findings = [
@@ -107,11 +121,12 @@ class SecurityAgent(BaseAgent):
             heuristic_findings = scan_file_heuristics(file_path, content)
             all_findings.extend(heuristic_findings)
 
-        # 2. Build batched prompt with all files in XML blocks
+        # 2. Build batched prompt with redacted source in XML blocks
         files_block_parts = []
         for file_path, content in files.items():
-            # Truncate very large files to avoid blowing up context
-            truncated = content[:8000] if len(content) > 8000 else content
+            # Redact secrets before sending to external LLM and bound prompt size
+            safe_content = redact_secrets(content)
+            truncated = safe_content[:MAX_BATCH_FILE_CHARS] if len(safe_content) > MAX_BATCH_FILE_CHARS else safe_content
             files_block_parts.append(
                 f"<file path=\"{file_path}\">\n{truncated}\n</file>"
             )
@@ -120,15 +135,29 @@ class SecurityAgent(BaseAgent):
         prompt = SECURITY_BATCH_PROMPT.format(files_block=files_block)
 
         # 3. Single LLM call for the entire batch
+        self.last_error = None
         try:
             llm_result = self.invoke(prompt=prompt, response_schema=SecurityAnalysisResult)
             if llm_result and hasattr(llm_result, "findings"):
                 all_findings.extend(llm_result.findings)
-        except Exception as e:
+        except AgentInvocationError as e:
+            self.last_error = {
+                "code": e.error_code,
+                "message": redact_secrets(str(e)),
+                "fatal": e.error_code in ("MISSING_API_KEY", "INVALID_API_KEY"),
+            }
             logger.warning(
                 "security_agent.analyze_batch.llm_failed",
                 file_count=len(files),
-                error=str(e)
+                error_code=e.error_code,
+                error=redact_secrets(str(e)),
+            )
+        except Exception as e:
+            self.last_error = {"code": "API_ERROR", "message": redact_secrets(str(e)), "fatal": False}
+            logger.warning(
+                "security_agent.analyze_batch.llm_failed",
+                file_count=len(files),
+                error=redact_secrets(str(e)),
             )
 
         # 4. Filter below confidence threshold
@@ -222,7 +251,7 @@ class SecurityAgent(BaseAgent):
 
 ### Snippet
 ```
-{vuln.snippet}
+{redact_secrets(vuln.snippet)}
 ```
 
 Generate a deep dive analysis of this specific vulnerability in this specific file.
@@ -240,10 +269,12 @@ Output your response as structured JSON matching the provided schema exactly.
             )
             return response, {**metadata, "status": "success", "source": "groq"}
         except AgentInvocationError as e:
+            safe_err = redact_secrets(str(e))
             logger.warning(
                 "security_agent.generate_analysis.fallback",
                 vuln_title=vuln.title,
-                error=str(e),
+                error_code=e.error_code,
+                error=safe_err,
                 retry_count=e.retry_count,
             )
             from ai.security.report_generator import generate_full_report
@@ -251,7 +282,7 @@ Output your response as structured JSON matching the provided schema exactly.
             return fallback, {
                 "status": "fallback",
                 "source": "deterministic",
-                "reason": f"Groq unavailable after {e.retry_count} retries: {e}",
+                "reason": f"Groq unavailable ({e.error_code}) after {e.retry_count} retries: {safe_err}",
                 "retry_count": e.retry_count,
             }
 

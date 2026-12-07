@@ -19,11 +19,13 @@ const STAGE_ORDER = [
 interface StageTimelineProps {
   currentStage: string;
   status: string;
+  errorMessage?: string | null;
 }
 
-export const StageTimeline: React.FC<StageTimelineProps> = ({ currentStage, status }) => {
+export const StageTimeline: React.FC<StageTimelineProps> = ({ currentStage, status, errorMessage }) => {
   let currentIndex = STAGE_ORDER.indexOf(currentStage);
   if (currentIndex === -1 && status === 'COMPLETED') currentIndex = STAGE_ORDER.length;
+  if (currentIndex === -1 && status === 'FAILED') currentIndex = STAGE_ORDER.indexOf('AI Analysis');
 
   return (
     <motion.div
@@ -91,7 +93,7 @@ export const StageTimeline: React.FC<StageTimelineProps> = ({ currentStage, stat
 
                 {isFailed && (
                   <div className="text-[10px] text-[#F05B68] mt-0.5 font-bold">
-                    Stage execution failed
+                    {errorMessage || 'Stage execution failed'}
                   </div>
                 )}
               </div>

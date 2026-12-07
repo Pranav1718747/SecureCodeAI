@@ -126,27 +126,36 @@ if _database_url:
     from urllib.parse import urlparse
 
     _parsed_db = urlparse(_database_url)
-    if not _parsed_db.scheme or not _parsed_db.hostname:
+    _db_scheme = (_parsed_db.scheme or "").lower()
+    if not _db_scheme:
         raise ImproperlyConfigured(
-            "DATABASE_URL is malformed; expected postgres://<user>:<password>@<host>:<port>/<dbname>."
+            "DATABASE_URL is malformed; missing scheme (e.g. postgresql://...)."
         )
 
-    # Render external Postgres hostnames (*.render.com) require TLS unless sslmode is already set.
-    _explicit_ssl = "sslmode=" in _database_url.lower()
-    _force_ssl = (
-        os.environ.get("DB_SSL_REQUIRE", "").lower() == "true"
-        or (_parsed_db.hostname or "").endswith(".render.com")
-    )
-    _db_config = dj_database_url.config(
-        default=_database_url,
-        conn_max_age=600,
-        conn_health_checks=True,
-        ssl_require=(_force_ssl and not _explicit_ssl),
-    )
-    _db_options = dict(_db_config.get("OPTIONS") or {})
-    _db_options.setdefault("connect_timeout", int(os.environ.get("DB_CONNECT_TIMEOUT", "10")))
-    _db_config["OPTIONS"] = _db_options
-    DATABASES['default'] = _db_config
+    if _db_scheme.startswith("sqlite"):
+        DATABASES['default'] = dj_database_url.parse(_database_url)
+    else:
+        if not _parsed_db.hostname:
+            raise ImproperlyConfigured(
+                "DATABASE_URL is malformed; expected postgres://<user>:<password>@<host>:<port>/<dbname>."
+            )
+
+        # Render external Postgres hostnames (*.render.com) require TLS unless sslmode is already set.
+        _explicit_ssl = "sslmode=" in _database_url.lower()
+        _force_ssl = (
+            os.environ.get("DB_SSL_REQUIRE", "").lower() == "true"
+            or (_parsed_db.hostname or "").endswith(".render.com")
+        )
+        _db_config = dj_database_url.parse(
+            _database_url,
+            conn_max_age=600,
+            conn_health_checks=True,
+            ssl_require=(_force_ssl and not _explicit_ssl),
+        )
+        _db_options = dict(_db_config.get("OPTIONS") or {})
+        _db_options.setdefault("connect_timeout", int(os.environ.get("DB_CONNECT_TIMEOUT", "10")))
+        _db_config["OPTIONS"] = _db_options
+        DATABASES['default'] = _db_config
 elif os.environ.get("POSTGRES_DB"):
     DATABASES['default'] = {
         'ENGINE': 'django.db.backends.postgresql',

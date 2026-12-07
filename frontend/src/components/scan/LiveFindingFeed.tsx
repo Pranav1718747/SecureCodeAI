@@ -2,6 +2,7 @@ import React from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { AlertTriangle, Bug, Lock, FileWarning, Search } from 'lucide-react';
 import { Vulnerability } from '../../types/scan';
+import { redactSecrets } from '../../utils/redact';
 
 const severityStyles = {
   CRITICAL: 'text-[#F05B68] bg-[#F05B68]/10 border-[#F05B68]/20',
@@ -81,7 +82,7 @@ export const LiveFindingFeed: React.FC<{ vulnerabilities: Vulnerability[] }> = (
                       </div>
 
                       <div className="text-xs font-mono bg-[#151E2D] p-2 rounded-lg text-[#F8FAFC] border border-white/[0.06] truncate">
-                        {vuln.snippet || 'Code snippet hidden'}
+                        {redactSecrets(vuln.snippet) || 'Code snippet hidden'}
                       </div>
                     </div>
                   </motion.div>

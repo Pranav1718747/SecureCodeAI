@@ -37,9 +37,17 @@ export const ProgressHeader: React.FC = () => {
               </h1>
 
               {/* Status Badge */}
-              <span className="inline-flex items-center gap-1.5 px-3 py-0.5 bg-[#18E6A8]/10 border border-[#18E6A8]/20 text-[#18E6A8] text-xs font-mono font-bold rounded-full animate-pulse">
-                <span className="w-2 h-2 rounded-full bg-[#18E6A8] animate-ping" />
-                IN PROGRESS
+              <span className={`inline-flex items-center gap-1.5 px-3 py-0.5 border text-xs font-mono font-bold rounded-full ${
+                scan.status === 'FAILED'
+                  ? 'bg-[#F05B68]/10 border-[#F05B68]/30 text-[#F05B68]'
+                  : scan.status === 'COMPLETED'
+                  ? 'bg-[#18E6A8]/10 border-[#18E6A8]/30 text-[#18E6A8]'
+                  : 'bg-[#18E6A8]/10 border-[#18E6A8]/20 text-[#18E6A8] animate-pulse'
+              }`}>
+                {scan.status !== 'COMPLETED' && scan.status !== 'FAILED' && (
+                  <span className="w-2 h-2 rounded-full bg-[#18E6A8] animate-ping" />
+                )}
+                {scan.status.replace('_', ' ')}
               </span>
             </div>
 

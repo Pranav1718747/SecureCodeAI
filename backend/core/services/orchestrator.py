@@ -4,17 +4,18 @@ import tempfile
 import structlog
 import traceback
 from django.utils import timezone
-from core.models import Scan, Vulnerability, Repository
+from core.models import Scan, Vulnerability, Repository, AgentLog
 from accounts.models import User
 from ai.agents.state import WorkflowState
+from ai.utils.redaction import redact_secrets
 
 logger = structlog.get_logger(__name__)
 
 
 def trigger_scan(repo: Repository, user: User, branch: str = None, commit: str = None) -> Scan:
-    """Creates a Scan record and dispatches the Celery task."""
+    """Creates a Scan record and dispatches the Celery task safely."""
     from core.tasks import execute_langgraph_scan
-    
+
     scan = Scan.objects.create(
         repository=repo,
         triggered_by=user,
@@ -23,8 +24,26 @@ def trigger_scan(repo: Repository, user: User, branch: str = None, commit: str =
         commit_hash=commit,
         status='QUEUED'
     )
-    
-    execute_langgraph_scan.delay(scan.id)
+
+    try:
+        task_result = execute_langgraph_scan.apply_async(args=[str(scan.id)])
+        try:
+            AgentLog.objects.create(
+                scan=scan,
+                agent_name="CeleryDispatcher",
+                step_index=0,
+                thought=f"Queued task_id={task_result.id}",
+            )
+        except Exception:
+            pass
+    except Exception as exc:
+        safe_err = redact_secrets(str(exc))
+        logger.error("trigger_scan.dispatch_failed", scan_id=str(scan.id), error=safe_err)
+        scan.status = 'FAILED'
+        scan.completed_at = timezone.now()
+        scan.error_message = f"Unable to dispatch scan to background worker: {safe_err[:250]}"
+        scan.save(update_fields=['status', 'completed_at', 'error_message'])
+
     return scan
 
 
@@ -40,25 +59,23 @@ class ScanOrchestrationService:
         scan = Scan.objects.get(id=scan_id)
         scan.status = 'IN_PROGRESS'
         scan.started_at = timezone.now()
-        scan.save()
-        
+        scan.error_message = None
+        scan.save(update_fields=['status', 'started_at', 'error_message'])
+
+        temp_dir_obj = None
         try:
-            print(f"[{timezone.now().isoformat()}] [Stage 1] Clone Repository - START", flush=True)
             self.notifier.publish_progress(scan_id, "Cloning Repository", 5)
             repo_url = scan.repository.clone_url or "local://stub"
             branch = scan.branch_name or scan.repository.default_branch
-            
+
             temp_dir_obj = tempfile.TemporaryDirectory()
             local_repo_path = temp_dir_obj.name
-            
+
             self.vcs.clone(repo_url, local_repo_path, branch)
-            print(f"[{timezone.now().isoformat()}] [Stage 1] Clone Repository - END", flush=True)
-            
-            print(f"[{timezone.now().isoformat()}] [Stage 2] Analyze Files - START", flush=True)
+
             self.notifier.publish_progress(scan_id, "Analyzing File Tree", 10)
-            
             file_tree = self.file_scanner.generate_file_tree(local_repo_path)
-            
+
             state = WorkflowState(
                 repository_id=scan.repository.id,
                 scan_id=str(scan.id),
@@ -67,39 +84,51 @@ class ScanOrchestrationService:
                 branch=branch,
                 file_tree=file_tree
             )
-            print(f"[{timezone.now().isoformat()}] [Stage 2] Analyze Files - END", flush=True)
-            
-            print(f"[{timezone.now().isoformat()}] [Stage 3] Detect Vulnerabilities - START", flush=True)
+
             self.notifier.publish_progress(scan_id, "Building Workflow Plan", 20)
+            self.notifier.publish_progress(scan_id, "AI Analysis", 30)
             final_state = self.ai.run_scan(state)
-            print(f"[{timezone.now().isoformat()}] [Stage 3] Detect Vulnerabilities - END", flush=True)
-            
-            print(f"[{timezone.now().isoformat()}] [Stage 4] Cleanup - START", flush=True)
-            self.notifier.publish_progress(scan_id, "Cleaning Up", 95)
-            temp_dir_obj.cleanup()
-            print(f"[{timezone.now().isoformat()}] [Stage 4] Cleanup - END", flush=True)
-            
-            scan.status = 'COMPLETED'
-            
+
+            if final_state.errors:
+                fatal_errs = [e for e in final_state.errors if e.error_code in ("MISSING_API_KEY", "INVALID_API_KEY")]
+                first_err = fatal_errs[0] if fatal_errs else final_state.errors[0]
+                safe_msg = redact_secrets(first_err.message)
+                if fatal_errs or not final_state.findings:
+                    scan.status = 'FAILED'
+                    scan.error_message = f"AI Analysis Failed ({first_err.error_code}): {safe_msg}"
+                else:
+                    scan.status = 'COMPLETED'
+                    scan.error_message = f"Completed with AI warnings ({first_err.error_code}): {safe_msg}"
+            else:
+                scan.status = 'COMPLETED'
+
         except Exception as e:
-            print(f"[{timezone.now().isoformat()}] ERROR encountered: {e}", flush=True)
-            logger.error("execute_scan.failed", scan_id=scan_id, error=str(e), traceback=traceback.format_exc())
+            safe_err = redact_secrets(str(e))
+            logger.error("execute_scan.failed", scan_id=str(scan_id), error=safe_err, traceback=redact_secrets(traceback.format_exc()))
             scan.status = 'FAILED'
-            scan.error_message = f"Analysis Failed: {str(e)}"
-                
+            scan.error_message = f"Analysis Failed: {safe_err}"
+
         finally:
-            print(f"[{timezone.now().isoformat()}] [Stage 6] Final Database Write - START", flush=True)
+            try:
+                self.notifier.publish_progress(scan_id, "Cleaning Up", 95)
+            except Exception:
+                pass
+            if temp_dir_obj is not None:
+                try:
+                    temp_dir_obj.cleanup()
+                except Exception as cleanup_exc:
+                    logger.warning("execute_scan.cleanup_failed", scan_id=str(scan_id), error=redact_secrets(str(cleanup_exc)))
+
             final_status = scan.status
-            final_error = scan.error_message
-            
+            final_error = redact_secrets(scan.error_message) if scan.error_message else None
+
             scan.refresh_from_db()
-            
+
             scan.status = final_status
             scan.error_message = final_error
             scan.completed_at = timezone.now()
-            
+
             scan.save(update_fields=['completed_at', 'status', 'error_message'])
-            print(f"[{timezone.now().isoformat()}] [Stage 6] Final Database Write - END", flush=True)
 
     @staticmethod
     def mark_false_positive(vuln_id: str, user: User):

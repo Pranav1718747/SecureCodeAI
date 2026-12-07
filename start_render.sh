@@ -1,9 +1,10 @@
 #!/bin/bash
 set -euo pipefail
 
-echo "==> Verifying PostgreSQL connectivity..."
+echo "==> Verifying PostgreSQL configuration and connectivity..."
 python - <<'PY'
 import os
+import socket
 import sys
 import time
 from urllib.parse import urlparse
@@ -12,14 +13,31 @@ sys.path.insert(0, os.path.join(os.getcwd(), "backend"))
 os.environ.setdefault("DJANGO_SETTINGS_MODULE", "config.settings")
 
 db_url = os.environ.get("DATABASE_URL", "").strip()
+parsed_host = None
+parsed_port = 5432
 if db_url:
     parsed = urlparse(db_url)
-    print(f"Target DB: host={parsed.hostname}, port={parsed.port or 5432}, db={(parsed.path or '').lstrip('/')}, ssl={'sslmode=' in db_url.lower() or (parsed.hostname or '').endswith('.render.com')}")
+    parsed_host = parsed.hostname
+    parsed_port = parsed.port or 5432
+    print(f"Target DB: host={parsed_host}, port={parsed_port}, db={(parsed.path or '').lstrip('/')}, ssl={'sslmode=' in db_url.lower() or (parsed_host or '').endswith('.render.com')}")
 
 import django
 django.setup()
 from django.db import connections
 from django.db.utils import OperationalError
+
+if parsed_host:
+    try:
+        socket.getaddrinfo(parsed_host, parsed_port)
+    except socket.gaierror as exc:
+        print(
+            f"ERROR: Cannot resolve PostgreSQL hostname '{parsed_host}' ({exc}). "
+            "This usually means DATABASE_URL in Render points to a deleted/expired Render database "
+            "or uses an Internal Database URL from a different region/account. "
+            "Update DATABASE_URL in the Render Dashboard with an active database's Connection String.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
 
 max_attempts = 5
 for attempt in range(1, max_attempts + 1):
@@ -31,8 +49,7 @@ for attempt in range(1, max_attempts + 1):
         print(f"DB connection attempt {attempt}/{max_attempts} failed: {exc}", file=sys.stderr)
         if attempt == max_attempts:
             print(
-                "ERROR: Unable to connect to PostgreSQL. Check that Render database 'securecode-db' is active "
-                "(free-tier Render Postgres databases expire after 30 days), DATABASE_URL is set, and external URLs use SSL.",
+                "ERROR: Unable to connect to PostgreSQL. Verify DATABASE_URL, database status, and SSL settings.",
                 file=sys.stderr,
             )
             sys.exit(1)

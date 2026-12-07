@@ -9,6 +9,7 @@ import { Vulnerability, Patch } from '../types/scan';
 import { Loader2, AlertCircle } from 'lucide-react';
 import { LiveScanProvider } from '../contexts/LiveScanContext';
 import { LiveScanDashboard } from './LiveScanDashboard';
+import { redactSecrets } from '../utils/redact';
 
 // Workspace Components
 import { VulnerabilityExplorer } from '../components/workspace/VulnerabilityExplorer';
@@ -174,6 +175,15 @@ const WorkspaceLayout = ({ scanId }: { scanId: string }) => {
         onGeneratePatch={handleGeneratePatch}
       />
 
+      {scan.status === 'FAILED' && (
+        <div className="px-6 py-3 bg-[#F05B68]/10 border-b border-[#F05B68]/30 flex items-center gap-3 text-xs font-mono text-[#F05B68]">
+          <AlertCircle className="h-4 w-4 flex-shrink-0" />
+          <span>
+            <strong>Scan Failed:</strong> {redactSecrets(scan.error_message) || 'AI analysis failed before completion.'}
+          </span>
+        </div>
+      )}
+
       <div className="flex flex-1 min-h-0 overflow-hidden">
         {/* LEFT PANEL - Vulnerability Explorer */}
         <div className="w-[320px] lg:w-[400px] shrink-0 border-r border-white/[0.08] flex flex-col z-20 bg-[#111827]">
@@ -221,11 +231,15 @@ const WorkspaceLayout = ({ scanId }: { scanId: string }) => {
             </>
           ) : (
             <div className="flex-1 flex items-center justify-center">
-              <div className="text-center text-[#94A3B8] font-sans">
-                <AlertCircle className="h-12 w-12 mx-auto mb-4 text-[#18E6A8] opacity-50" />
-                <p className="font-bold text-[#F8FAFC]">No vulnerability selected</p>
+              <div className="text-center text-[#94A3B8] font-sans max-w-md px-6">
+                <AlertCircle className={`h-12 w-12 mx-auto mb-4 ${scan.status === 'FAILED' ? 'text-[#F05B68]' : 'text-[#18E6A8] opacity-50'}`} />
+                <p className="font-bold text-[#F8FAFC]">
+                  {scan.status === 'FAILED' ? 'Security Scan Failed' : 'No vulnerability selected'}
+                </p>
                 <p className="text-xs mt-1 text-[#94A3B8] font-mono">
-                  Select an item from the explorer to begin investigation.
+                  {scan.status === 'FAILED'
+                    ? (redactSecrets(scan.error_message) || 'AI analysis failed during execution. Check worker logs and retry.')
+                    : 'Select an item from the explorer to begin investigation.'}
                 </p>
               </div>
             </div>

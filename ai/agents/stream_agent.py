@@ -16,11 +16,12 @@ from ai.agents.state import WorkflowState, AgentError
 from ai.security.agent import SecurityAgent
 from ai.knowledge.agent import KnowledgeAgent
 from ai.critic.agent import CriticAgent
+from ai.utils.redaction import redact_secrets
 
 logger = structlog.get_logger(__name__)
 
-# Number of files to process per LLM batch request
-BATCH_SIZE = 5
+# Number of files to process per LLM batch request (tuned for 512MB RAM & Groq TPM)
+BATCH_SIZE = 3
 
 
 class StreamAgent:
@@ -104,20 +105,23 @@ class StreamAgent:
                         file_path=finding.file_path,
                         exists="NO",
                     )
-                    
+
+                safe_snippet = redact_secrets(finding.code_snippet)
+                safe_context = redact_secrets(code_context)
+
                 vuln_objects.append(Vulnerability(
                     scan=scan,
                     cwe_id=getattr(finding, 'cwe_id', ''),
                     owasp_category=finding.owasp_category.value if hasattr(finding.owasp_category, 'value') else str(finding.owasp_category),
                     title=finding.vulnerability_type,
-                    description=f"{finding.description}\n\nExplanation: {finding.explanation}",
+                    description=redact_secrets(f"{finding.description}\n\nExplanation: {finding.explanation}"),
                     severity=finding.severity.value if hasattr(finding.severity, 'value') else str(finding.severity),
                     confidence_score=finding.confidence,
                     file_path=finding.file_path,
                     line_start=finding.line_number,
                     line_end=finding.line_number,
-                    snippet=finding.code_snippet,
-                    code_context=code_context,
+                    snippet=safe_snippet,
+                    code_context=safe_context,
                     language=language,
                     context_line_start=context_line_start
                 ))
@@ -230,7 +234,9 @@ class StreamAgent:
                 
         progress_thread = threading.Thread(target=emit_smooth_progress, daemon=True)
         progress_thread.start()
-        
+        all_errors = list(state.errors)
+        skip_remaining_llm = any(e.error_code in ("MISSING_API_KEY", "INVALID_API_KEY") for e in all_errors)
+
         try:
             # 1. Read all files in this batch
             file_contents: dict[str, str] = {}
@@ -248,8 +254,27 @@ class StreamAgent:
             batch_findings = []
             
             if file_contents:
-                # 2. Single LLM call for the entire batch
-                new_findings = self.security_agent.analyze_batch(file_contents)
+                if skip_remaining_llm:
+                    # Fast heuristic fallback when API key is known invalid/missing
+                    from ai.security.detectors import scan_file_heuristics
+                    new_findings = []
+                    for fp, content in file_contents.items():
+                        new_findings.extend(scan_file_heuristics(fp, content))
+                else:
+                    # 2. Single LLM call for the entire batch
+                    new_findings = self.security_agent.analyze_batch(file_contents)
+                    if self.security_agent.last_error:
+                        err_info = self.security_agent.last_error
+                        all_errors.append(
+                            AgentError(
+                                agent_name="SecurityAgent",
+                                error_code=err_info["code"],
+                                message=err_info["message"],
+                            )
+                        )
+                        if err_info.get("fatal"):
+                            # Do not burn cycles retrying remaining batches with an invalid key
+                            remaining_files = []
                 
                 # 3. Critic validation (deterministic rules only for speed)
                 for finding in new_findings:
@@ -260,16 +285,18 @@ class StreamAgent:
             
             new_processed = processed_files + len(batch_files)
             
-            # Wait for smooth progress emission to finish to prevent race conditions
-            progress_thread.join()
+            # Wait briefly for smooth progress emission to avoid blocking indefinitely
+            progress_thread.join(timeout=3.0)
             
-            # 4. Bulk DB insert + single WS event for all findings in this batch
+            # 4. Bulk DB insert + single WS event (or progress sync for clean batches)
             if batch_findings and state.scan_id:
                 self._bulk_save_and_stream(
                     batch_findings, state.scan_id,
                     new_processed, state.total_files,
                     file_contents
                 )
+            elif state.scan_id and batch_files:
+                self._stream_progress(state.scan_id, batch_files[-1], new_processed, state.total_files)
             
             t_end = time.time()
             logger.info(
@@ -280,11 +307,15 @@ class StreamAgent:
             )
                 
         except Exception as e:
-            logger.error("stream_agent.run.batch_failed", error=str(e))
+            safe_err = redact_secrets(str(e))
+            logger.error("stream_agent.run.batch_failed", error=safe_err)
+            all_errors.append(AgentError(agent_name="StreamAgent", error_code="BATCH_FAILED", message=safe_err))
+            progress_thread.join(timeout=1.0)
             new_processed = processed_files + len(batch_files)
             
         return {
             "files_to_scan": remaining_files,
             "processed_files": new_processed,
-            "findings": all_findings
+            "findings": all_findings,
+            "errors": all_errors,
         }

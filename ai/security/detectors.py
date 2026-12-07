@@ -3,6 +3,7 @@
 import re
 from typing import Optional
 from ai.security.schemas import Finding, SeverityLevel, OWASPCategory
+from ai.utils.redaction import redact_secrets
 
 
 # Vulnerability patterns (regex match rules)
@@ -84,7 +85,7 @@ def scan_file_heuristics(file_path: str, content: str) -> list[Finding]:
                     confidence=0.90,
                     description="Raw string formatting in SQL query string.",
                     explanation="Constructing SQL queries via string interpolation or concatenation allows unescaped user input to alter SQL execution logic.",
-                    code_snippet=stripped,
+                    code_snippet=redact_secrets(stripped),
                 )
             )
 
@@ -103,7 +104,7 @@ def scan_file_heuristics(file_path: str, content: str) -> list[Finding]:
                     confidence=0.85,
                     description=rule["description"],
                     explanation=rule["explanation"],
-                    code_snippet=stripped,
+                    code_snippet=redact_secrets(stripped),
                 )
                 findings.append(finding)
 
