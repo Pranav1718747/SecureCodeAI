@@ -8,15 +8,8 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 ENV_PATH = PROJECT_ROOT / ".env"
 
-print(f"--- Environment Loading Trace ---")
-print(f"Current working directory: {os.getcwd()}")
-print(f"Absolute path to .env: {ENV_PATH}")
-print(f"Exists: {ENV_PATH.exists()}")
-
-# Load explicitly
-loaded = load_dotenv(dotenv_path=ENV_PATH, override=True)
-print(f"Loaded: {loaded}")
-print(f"---------------------------------")
+# Load explicitly without overriding platform/environment-injected variables
+loaded = load_dotenv(dotenv_path=ENV_PATH, override=False)
 
 class Settings(BaseSettings):
     github_token: str | None = None

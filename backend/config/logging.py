@@ -23,8 +23,10 @@ LOGGING = {
             "formatter": "console",
         },
         "file": {
-            "class": "logging.FileHandler",
+            "class": "logging.handlers.RotatingFileHandler",
             "filename": "securecodeai_backend.log",
+            "maxBytes": 5 * 1024 * 1024,
+            "backupCount": 2,
             "formatter": "json",
         },
     },
@@ -35,6 +37,11 @@ LOGGING = {
             "propagate": False,
         },
         "accounts": {
+            "handlers": ["console", "file"],
+            "level": "INFO",
+            "propagate": False,
+        },
+        "core": {
             "handlers": ["console", "file"],
             "level": "INFO",
             "propagate": False,

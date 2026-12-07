@@ -19,16 +19,29 @@ sys.path.append(str(BASE_DIR.parent))
 from django.core.exceptions import ImproperlyConfigured
 
 DEBUG = os.environ.get("DEBUG", "False").lower() == "true"
+TESTING = 'test' in sys.argv or 'pytest' in sys.modules or os.environ.get("CI") == "true"
+_COLLECTING_STATIC = 'collectstatic' in sys.argv
 
-if not DEBUG:
+if not DEBUG and not _COLLECTING_STATIC:
     SECRET_KEY = os.environ.get("SECRET_KEY")
     if not SECRET_KEY:
         raise ImproperlyConfigured("SECRET_KEY environment variable is missing in production. Do NOT use default keys.")
 else:
     SECRET_KEY = os.environ.get("SECRET_KEY", "insecure-default-key-for-dev")
 
-ALLOWED_HOSTS = os.environ.get("ALLOWED_HOSTS", "localhost,127.0.0.1,backend").split(",") if DEBUG else os.environ.get("ALLOWED_HOSTS", "").split(",")
-if not DEBUG and not any(ALLOWED_HOSTS):
+ALLOWED_HOSTS = [
+    h.strip()
+    for h in (
+        os.environ.get("ALLOWED_HOSTS", "localhost,127.0.0.1,backend")
+        if DEBUG
+        else os.environ.get("ALLOWED_HOSTS", "")
+    ).split(",")
+    if h.strip()
+]
+_render_hostname = os.environ.get("RENDER_EXTERNAL_HOSTNAME", "").strip()
+if _render_hostname and _render_hostname not in ALLOWED_HOSTS:
+    ALLOWED_HOSTS.append(_render_hostname)
+if not DEBUG and not _COLLECTING_STATIC and not ALLOWED_HOSTS:
     raise ImproperlyConfigured("ALLOWED_HOSTS is required in production.")
 
 
@@ -57,6 +70,7 @@ INSTALLED_APPS = [
 
 MIDDLEWARE = [
     'django.middleware.security.SecurityMiddleware',
+    'whitenoise.middleware.WhiteNoiseMiddleware',
     'corsheaders.middleware.CorsMiddleware',
     'django.contrib.sessions.middleware.SessionMiddleware',
     'django.middleware.common.CommonMiddleware',
@@ -100,15 +114,39 @@ DATABASES = {
     }
 }
 # Override with DATABASE_URL or POSTGRES_DB if present
-if os.environ.get("DATABASE_URL"):
+_database_url = os.environ.get("DATABASE_URL", "").strip()
+if _database_url:
     try:
         import dj_database_url
-        DATABASES['default'] = dj_database_url.config(
-            conn_max_age=600,
-            conn_health_checks=True,
+    except ImportError as exc:
+        raise ImproperlyConfigured(
+            "dj-database-url is required when DATABASE_URL is set."
+        ) from exc
+
+    from urllib.parse import urlparse
+
+    _parsed_db = urlparse(_database_url)
+    if not _parsed_db.scheme or not _parsed_db.hostname:
+        raise ImproperlyConfigured(
+            "DATABASE_URL is malformed; expected postgres://<user>:<password>@<host>:<port>/<dbname>."
         )
-    except ImportError:
-        pass
+
+    # Render external Postgres hostnames (*.render.com) require TLS unless sslmode is already set.
+    _explicit_ssl = "sslmode=" in _database_url.lower()
+    _force_ssl = (
+        os.environ.get("DB_SSL_REQUIRE", "").lower() == "true"
+        or (_parsed_db.hostname or "").endswith(".render.com")
+    )
+    _db_config = dj_database_url.config(
+        default=_database_url,
+        conn_max_age=600,
+        conn_health_checks=True,
+        ssl_require=(_force_ssl and not _explicit_ssl),
+    )
+    _db_options = dict(_db_config.get("OPTIONS") or {})
+    _db_options.setdefault("connect_timeout", int(os.environ.get("DB_CONNECT_TIMEOUT", "10")))
+    _db_config["OPTIONS"] = _db_options
+    DATABASES['default'] = _db_config
 elif os.environ.get("POSTGRES_DB"):
     DATABASES['default'] = {
         'ENGINE': 'django.db.backends.postgresql',
@@ -117,7 +155,16 @@ elif os.environ.get("POSTGRES_DB"):
         'PASSWORD': os.environ.get("POSTGRES_PASSWORD", ""),
         'HOST': os.environ.get("POSTGRES_HOST", "localhost"),
         'PORT': os.environ.get("POSTGRES_PORT", "5432"),
+        'CONN_MAX_AGE': 600,
+        'CONN_HEALTH_CHECKS': True,
+        'OPTIONS': {
+            'connect_timeout': int(os.environ.get("DB_CONNECT_TIMEOUT", "10")),
+        },
     }
+elif not DEBUG and not TESTING and not _COLLECTING_STATIC:
+    raise ImproperlyConfigured(
+        "DATABASE_URL (or POSTGRES_DB) environment variable is required when DEBUG=False."
+    )
 
 
 # Password validation
@@ -210,28 +257,61 @@ SIMPLE_JWT = {
 }
 
 # --- CORS ---
-CORS_ALLOWED_ORIGINS = os.environ.get(
-    "CORS_ALLOWED_ORIGINS", 
-    "http://localhost:3000,http://127.0.0.1:3000" if DEBUG else ""
-).split(",")
-if not DEBUG and not any(CORS_ALLOWED_ORIGINS):
+CORS_ALLOWED_ORIGINS = [
+    origin.strip()
+    for origin in os.environ.get(
+        "CORS_ALLOWED_ORIGINS",
+        "http://localhost:3000,http://127.0.0.1:3000" if DEBUG else ""
+    ).split(",")
+    if origin.strip()
+]
+if not DEBUG and not _COLLECTING_STATIC and not CORS_ALLOWED_ORIGINS:
     raise ImproperlyConfigured("CORS_ALLOWED_ORIGINS is required in production.")
 
-# --- Redis & Celery ---
+# --- Redis & Celery (Kept independent from Django LocMemCache throttling) ---
 REDIS_URL = os.environ.get("REDIS_URL", "redis://localhost:6379/0")
 CELERY_BROKER_URL = os.environ.get("CELERY_BROKER_URL", REDIS_URL)
 CELERY_RESULT_BACKEND = os.environ.get("CELERY_RESULT_BACKEND", REDIS_URL)
 CELERY_ACCEPT_CONTENT = ["json"]
 CELERY_TASK_SERIALIZER = "json"
 CELERY_RESULT_SERIALIZER = "json"
+CELERY_BROKER_CONNECTION_RETRY_ON_STARTUP = True
+CELERY_WORKER_PREFETCH_MULTIPLIER = 1
+CELERY_WORKER_MAX_TASKS_PER_CHILD = 20
+CELERY_WORKER_MAX_MEMORY_PER_CHILD = 220000  # ~220 MB cap for 512 MB Render instance
+CELERY_TASK_ACKS_LATE = True
+CELERY_TASK_REJECT_ON_WORKER_LOST = True
+CELERY_RESULT_EXPIRES = 3600
+CELERY_TASK_SOFT_TIME_LIMIT = 300
+CELERY_TASK_TIME_LIMIT = 360
 
-# --- Cache (In-Memory for fast, zero-latency throttles and API sessions) ---
-CACHES = {
-    "default": {
-        "BACKEND": "django.core.cache.backends.locmem.LocMemCache",
-        "LOCATION": "securecode-ai-cache",
+if CELERY_BROKER_URL.startswith("rediss://"):
+    import ssl
+    CELERY_BROKER_USE_SSL = {"ssl_cert_reqs": ssl.CERT_NONE}
+if CELERY_RESULT_BACKEND.startswith("rediss://"):
+    import ssl
+    CELERY_REDIS_BACKEND_USE_SSL = {"ssl_cert_reqs": ssl.CERT_NONE}
+
+# --- Cache ---
+# LocMemCache avoids Redis network RTT on DRF throttling in single-process 512 MB deployments.
+# Set USE_REDIS_CACHE=True when scaling horizontally across multiple web workers.
+if os.environ.get("USE_REDIS_CACHE", "False").lower() == "true" and REDIS_URL:
+    CACHES = {
+        "default": {
+            "BACKEND": "django.core.cache.backends.redis.RedisCache",
+            "LOCATION": REDIS_URL,
+        }
     }
-}
+else:
+    CACHES = {
+        "default": {
+            "BACKEND": "django.core.cache.backends.locmem.LocMemCache",
+            "LOCATION": "securecode-ai-cache",
+            "OPTIONS": {
+                "MAX_ENTRIES": 5000,
+            },
+        }
+    }
 
 
 # --- Spectacular (Swagger/OpenAPI) ---
@@ -263,7 +343,6 @@ CHANNEL_LAYERS = {
 }
 
 # In-memory fallbacks during tests or CI without Redis
-TESTING = 'test' in sys.argv or 'pytest' in sys.modules or os.environ.get("CI") == "true"
 if TESTING:
     CHANNEL_LAYERS = {
         'default': {

@@ -1,5 +1,5 @@
 # Multistage Dockerfile for Django REST Backend & Celery Worker
-FROM python:3.11-slim as base
+FROM python:3.12-slim AS base
 
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1
