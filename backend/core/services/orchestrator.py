@@ -192,10 +192,15 @@ class ScanOrchestrationService:
         ai_status_val = "PENDING"
         ai_error_val: Optional[str] = None
         ai_provider_val: Optional[str] = os.environ.get("LLM_PROVIDER") or (
-            "openrouter" if os.environ.get("OPENROUTER_API_KEY") and not os.environ.get("GROQ_API_KEY") else "groq"
+            "groq" if os.environ.get("GROQ_API_KEY") and not os.environ.get("OPENROUTER_API_KEY") else "openrouter"
         )
         ai_model_val: Optional[str] = (
-            os.environ.get("OPENROUTER_MODEL_ID") or os.environ.get("LLM_MODEL_ID") or "meta-llama/llama-3.1-8b-instruct:free"
+            (
+                os.environ.get("OPENROUTER_MODEL")
+                or os.environ.get("OPENROUTER_MODEL_ID")
+                or os.environ.get("LLM_MODEL_ID")
+                or "openai/gpt-4o-mini"
+            )
             if ai_provider_val == "openrouter"
             else os.environ.get("GROQ_MODEL") or os.environ.get("LLM_MODEL_ID") or "qwen/qwen3.8-27b"
         )

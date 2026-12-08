@@ -707,3 +707,99 @@ class GitRemediationAndPatchPreviewTestCase(TestCase):
             self.assertTrue(len(commit_sha) >= 7)
             with open(target_file, "r") as f:
                 self.assertEqual(f.read(), "x = 2\n")
+
+
+class OpenRouterMigrationTestCase(TestCase):
+    def test_openrouter_is_primary_even_when_groq_key_present(self):
+        from unittest.mock import patch
+        from ai.security.agent import SecurityAgent
+
+        with patch.dict(
+            "os.environ",
+            {
+                "LLM_PROVIDER": "",
+                "OPENROUTER_API_KEY": "sk-or-v1-test123",
+                "GROQ_API_KEY": "gsk_test123",
+                "OPENROUTER_MODEL": "openai/gpt-4o-mini",
+            },
+        ):
+            agent = SecurityAgent()
+            self.assertEqual(agent.provider, "openrouter")
+            self.assertEqual(agent.model_id, "openai/gpt-4o-mini")
+
+    def test_openrouter_model_env_resolution_order(self):
+        from unittest.mock import patch
+        from ai.security.agent import SecurityAgent
+
+        with patch.dict(
+            "os.environ",
+            {
+                "LLM_PROVIDER": "openrouter",
+                "OPENROUTER_MODEL": "anthropic/claude-3.5-sonnet",
+                "OPENROUTER_MODEL_ID": "ignored",
+                "LLM_MODEL_ID": "ignored",
+            },
+        ):
+            self.assertEqual(SecurityAgent().model_id, "anthropic/claude-3.5-sonnet")
+
+        with patch.dict(
+            "os.environ",
+            {"LLM_PROVIDER": "openrouter", "OPENROUTER_MODEL": "", "OPENROUTER_MODEL_ID": "", "LLM_MODEL_ID": ""},
+        ):
+            self.assertEqual(SecurityAgent().model_id, "openai/gpt-4o-mini")
+
+    def test_openrouter_patch_agent_uses_openrouter_source(self):
+        from unittest.mock import MagicMock, patch
+        from ai.patches.agent import PatchAgent
+
+        mock_client = MagicMock()
+        mock_choice = MagicMock()
+        mock_choice.message.content = (
+            '{"summary": "Fix SQLi", "explanation": "Use parameterized query", '
+            '"reasoning": "Parameterization prevents SQL injection", '
+            '"patch": "x = 2", "diff": "--- a/app.py\\n+++ b/app.py\\n@@ -1 +1 @@\\n-x=1\\n+x=2", '
+            '"unified_diff": "--- a/app.py\\n+++ b/app.py\\n@@ -1 +1 @@\\n-x=1\\n+x=2", '
+            '"files_modified": ["app.py"], "confidence": 0.95, "breaking_change": false, '
+            '"validation": "Unit tests pass", "commit_message": "Fix SQLi", '
+            '"pr_title": "Fix SQLi", "pr_description": "Parameterized query"}'
+        )
+        mock_resp = MagicMock(choices=[mock_choice], usage=MagicMock(prompt_tokens=10, completion_tokens=20))
+        mock_client.chat.completions.create.return_value = mock_resp
+
+        with patch.dict("os.environ", {"LLM_PROVIDER": "openrouter", "OPENROUTER_API_KEY": "sk-or-v1-test123"}):
+            agent = PatchAgent()
+            agent._openrouter_client = mock_client
+            resp, meta = agent.generate_patch(
+                "SQLi",
+                "Unsanitized input",
+                "HIGH",
+                "CWE-89",
+                "app.py",
+                "app.py",
+                1,
+                "x = 1",
+            )
+            self.assertEqual(agent.provider, "openrouter")
+            self.assertIn(meta["source"], ("openrouter", "deterministic"))
+            self.assertTrue(len(resp.summary) > 0)
+
+    def test_openrouter_insufficient_credits_402_not_retried_and_no_groq_fallback(self):
+        from unittest.mock import MagicMock, patch
+        from ai.agents.base import AgentInvocationError
+        from ai.security.agent import SecurityAgent
+        from ai.patches.agent import PatchResponse
+
+        class PaymentRequiredError(Exception):
+            status_code = 402
+
+        mock_client = MagicMock()
+        mock_client.chat.completions.create.side_effect = PaymentRequiredError("402 Insufficient credits")
+
+        with patch.dict("os.environ", {"LLM_PROVIDER": "openrouter", "OPENROUTER_API_KEY": "sk-or-v1-test123", "GROQ_API_KEY": "gsk_should_not_be_used"}):
+            agent = SecurityAgent()
+            agent._openrouter_client = mock_client
+            with self.assertRaises(AgentInvocationError) as ctx:
+                agent.invoke("Analyze code", PatchResponse)
+            self.assertEqual(ctx.exception.error_code, "INSUFFICIENT_QUOTA")
+            self.assertEqual(mock_client.chat.completions.create.call_count, 1)
+            self.assertIsNone(agent._groq_client)

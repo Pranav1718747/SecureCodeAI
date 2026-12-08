@@ -406,7 +406,7 @@ class PatchViewSet(viewsets.ModelViewSet):
             return Response({
                 "success": metadata.get("status", "success") == "success",
                 "status": metadata.get("status", "success"),
-                "source": metadata.get("source", "groq"),
+                "source": metadata.get("source", os.environ.get("LLM_PROVIDER", "openrouter")),
                 "retry_count": metadata.get("retry_count", 0),
                 "patch_id": existing_patch.id,
                 "explanation": existing_patch.explanation,
@@ -426,7 +426,7 @@ class PatchViewSet(viewsets.ModelViewSet):
             return Response({
                 "success": metadata.get("status", "success") == "success",
                 "status": metadata.get("status", "success"),
-                "source": metadata.get("source", "groq"),
+                "source": metadata.get("source", os.environ.get("LLM_PROVIDER", "openrouter")),
                 "retry_count": metadata.get("retry_count", 0),
                 "patch_id": patch.id,
                 "explanation": patch.explanation,

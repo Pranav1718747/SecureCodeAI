@@ -316,7 +316,9 @@ class BaseAgent(ABC):
 
     @property
     def provider(self) -> str:
-        """Resolve active LLM provider cleanly without assuming Groq-only deployments."""
+        """Resolve active LLM provider with OpenRouter as primary default."""
+        if self._openrouter_client is not None:
+            return "openrouter"
         if self._groq_client is not None:
             return "groq"
         explicit = os.environ.get("LLM_PROVIDER", "").strip().lower()
@@ -324,20 +326,25 @@ class BaseAgent(ABC):
             return explicit
         has_openrouter = bool(os.environ.get("OPENROUTER_API_KEY", "").strip())
         has_groq = bool(os.environ.get("GROQ_API_KEY", "").strip())
-        if has_openrouter and not has_groq:
+        if has_openrouter:
             return "openrouter"
-        return "groq"
+        if has_groq:
+            return "groq"
+        return "openrouter"
 
     @property
     def model_id(self) -> str:
         if self._explicit_model_id:
             return self._explicit_model_id
         if self.provider == "openrouter":
-            or_model = os.environ.get("OPENROUTER_MODEL_ID", "").strip()
+            or_model = (
+                os.environ.get("OPENROUTER_MODEL", "").strip()
+                or os.environ.get("OPENROUTER_MODEL_ID", "").strip()
+            )
             if or_model:
                 return or_model
             env_model = os.environ.get("LLM_MODEL_ID", "").strip()
-            return env_model or "meta-llama/llama-3.1-8b-instruct:free"
+            return env_model or "openai/gpt-4o-mini"
         groq_model = os.environ.get("GROQ_MODEL", "").strip()
         if groq_model:
             return groq_model

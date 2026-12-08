@@ -321,8 +321,13 @@ if not DEBUG and not TESTING and not _COLLECTING_STATIC:
         raise ImproperlyConfigured("REDIS_URL environment variable must be a valid redis:// or rediss:// URL in production.")
 
 # Validate AI provider configuration safely without logging secrets
+LLM_PROVIDER = os.environ.get("LLM_PROVIDER", "openrouter").strip().lower()
 GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "").strip()
 OPENROUTER_API_KEY = os.environ.get("OPENROUTER_API_KEY", "").strip()
+OPENROUTER_MODEL = os.environ.get(
+    "OPENROUTER_MODEL",
+    os.environ.get("OPENROUTER_MODEL_ID", os.environ.get("LLM_MODEL_ID", "openai/gpt-4o-mini")),
+).strip()
 GROQ_MODEL = os.environ.get("GROQ_MODEL", os.environ.get("LLM_MODEL_ID", "qwen/qwen3.8-27b")).strip()
 if not DEBUG and not TESTING and not _COLLECTING_STATIC and not GROQ_API_KEY and not OPENROUTER_API_KEY:
     import logging as _stdlib_logging

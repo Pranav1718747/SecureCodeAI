@@ -86,7 +86,7 @@ Output your response as structured JSON matching the provided schema exactly.
                 retry_count=metadata.get("retry_count", 0),
                 latency_ms=metadata.get("latency_ms"),
             )
-            return response, {**metadata, "status": "success", "source": "groq"}
+            return response, {**metadata, "status": "success", "source": self.provider}
         except AgentInvocationError as e:
             safe_err = redact_secrets(str(e))
             logger.warning(
