@@ -1,10 +1,12 @@
 import { Vulnerability, Patch } from '../../../types/scan';
-import { ShieldCheck, ServerCrash, Cpu, Activity, CheckCircle2, ChevronRight, XCircle, HelpCircle } from 'lucide-react';
+import { ShieldCheck, ServerCrash, Cpu, Activity, CheckCircle2, ChevronRight, XCircle, HelpCircle, Loader2, Play } from 'lucide-react';
 import { motion } from 'framer-motion';
 
 interface ValidationTabProps {
   vuln: Vulnerability;
   patch: Patch;
+  isVerifying?: boolean;
+  onVerify?: () => void;
 }
 
 type CheckState = 'passed' | 'failed' | 'not_run';
@@ -15,21 +17,26 @@ const getCheckState = (val: boolean | null | undefined): CheckState => {
   return 'not_run';
 };
 
-export const ValidationTab = ({ vuln: _vuln, patch }: ValidationTabProps) => {
+export const ValidationTab = ({ vuln: _vuln, patch, isVerifying = false, onVerify }: ValidationTabProps) => {
   const v = patch.ai_response_json?.validation;
+  const hasRealDiff = Boolean((patch.diff_content || '').trim().length > 0 && (patch.diff_content || '').includes('@@'));
+  const patchApplyState = getCheckState(v?.patch_apply_passed);
   const syntaxState = getCheckState(v?.syntax_passed);
   const semgrepState = getCheckState(v?.semgrep_passed);
   const banditState = getCheckState(v?.bandit_passed);
   const compilationState = getCheckState(v?.compilation_passed);
+  const testsState = getCheckState(v?.tests_passed);
 
-  const states = [syntaxState, semgrepState, banditState, compilationState];
-  const anyFailed = patch.status === 'REJECTED' || v?.status === 'FAILED' || states.includes('failed');
+  const states = [patchApplyState, syntaxState, semgrepState, banditState, compilationState, testsState];
+  const isRunning = isVerifying || v?.status === 'RUNNING' || patch.status === 'VERIFYING';
+  const anyFailed = !isRunning && (!hasRealDiff || patch.status === 'REJECTED' || v?.status === 'FAILED' || states.includes('failed'));
   const anyPassed = states.includes('passed');
-  const isVerified = !anyFailed && anyPassed && v?.status !== 'NOT_RUN' && v?.status !== 'UNKNOWN';
-  const isNotRun = !anyFailed && !isVerified;
+  const isVerified = !isRunning && !anyFailed && hasRealDiff && anyPassed && v?.status === 'VERIFIED';
+  const isNotRun = !isRunning && !anyFailed && !isVerified;
 
   const confidence = patch.ai_response_json?.confidence ?? 0;
   const isRejected = anyFailed;
+  const checks = Array.isArray(v?.checks) ? v.checks : [];
 
   const renderCheckBadge = (state: CheckState) => {
     if (state === 'passed') {
@@ -81,7 +88,9 @@ export const ValidationTab = ({ vuln: _vuln, patch }: ValidationTabProps) => {
               : 'p-4 bg-[#18E6A8]/20 rounded-2xl flex-shrink-0 border border-[#18E6A8]/30'
           }
         >
-          {isRejected ? (
+          {isRunning ? (
+            <Loader2 className="h-10 w-10 text-[#18E6A8] animate-spin" />
+          ) : isRejected ? (
             <XCircle className="h-10 w-10 text-[#F05B68]" />
           ) : isNotRun ? (
             <HelpCircle className="h-10 w-10 text-[#FBBF24]" />
@@ -92,28 +101,50 @@ export const ValidationTab = ({ vuln: _vuln, patch }: ValidationTabProps) => {
         <div className="flex-1 text-center md:text-left">
           <h2
             className={
-              isRejected
+              isRunning
+                ? 'text-xl font-bold text-[#18E6A8] mb-1'
+                : isRejected
                 ? 'text-xl font-bold text-[#F05B68] mb-1'
                 : isNotRun
                 ? 'text-xl font-bold text-[#FBBF24] mb-1'
                 : 'text-xl font-bold text-[#18E6A8] mb-1'
             }
           >
-            {isRejected
+            {isRunning
+              ? 'Running Isolated Patch Validation...'
+              : isRejected
               ? 'Patch Verification Failed'
               : isNotRun
               ? 'Validation Not Run'
               : 'Patch Verified Safe'}
           </h2>
           <p className="text-xs text-[#94A3B8] leading-relaxed">
-            {isRejected
-              ? 'This AI-generated patch failed automated security or syntax checks and cannot be merged.'
+            {isRunning
+              ? 'Applying diff in isolated temporary worktree and executing syntax, security, and test checks.'
+              : isRejected
+              ? 'This AI-generated patch failed automated applicability, security, or syntax checks and cannot be merged.'
               : isNotRun
-              ? 'No verification checks have executed with positive evidence for this patch yet. Review carefully before applying.'
-              : 'This AI-generated patch has passed all executed security and syntax verification checks.'}
+              ? 'No verification checks have executed with positive evidence for this patch yet. Click Run Validation to execute worktree checks.'
+              : 'This AI-generated patch applied cleanly and passed all executed security and syntax verification checks.'}
           </p>
+          {onVerify && (
+            <div className="mt-3">
+              <button
+                onClick={onVerify}
+                disabled={isRunning || !hasRealDiff}
+                className="inline-flex items-center gap-2 px-3.5 py-1.5 rounded-xl bg-[#151E2D] hover:bg-[#1E293B] border border-white/[0.12] text-xs font-mono font-bold text-[#F8FAFC] disabled:opacity-50"
+              >
+                {isRunning ? <Loader2 className="h-3.5 w-3.5 animate-spin text-[#18E6A8]" /> : <Play className="h-3.5 w-3.5 text-[#18E6A8]" />}
+                {isRunning ? 'Validating...' : isNotRun ? 'Run Validation' : 'Re-run Validation'}
+              </button>
+            </div>
+          )}
         </div>
         <div className="flex flex-col gap-2 shrink-0 w-full md:w-auto mt-4 md:mt-0 font-mono text-xs">
+          <div className="flex items-center justify-between gap-4">
+            <span className="text-[#94A3B8]">Patch Apply</span>
+            {renderCheckBadge(patchApplyState)}
+          </div>
           <div className="flex items-center justify-between gap-4">
             <span className="text-[#94A3B8]">Syntax Check</span>
             {renderCheckBadge(syntaxState)}
@@ -125,6 +156,10 @@ export const ValidationTab = ({ vuln: _vuln, patch }: ValidationTabProps) => {
           <div className="flex items-center justify-between gap-4">
             <span className="text-[#94A3B8]">Bandit Check</span>
             {renderCheckBadge(banditState)}
+          </div>
+          <div className="flex items-center justify-between gap-4">
+            <span className="text-[#94A3B8]">Targeted Tests</span>
+            {renderCheckBadge(testsState)}
           </div>
         </div>
       </motion.div>
@@ -350,6 +385,47 @@ export const ValidationTab = ({ vuln: _vuln, patch }: ValidationTabProps) => {
           </div>
         </div>
       </motion.div>
+
+      {checks.length > 0 && (
+        <motion.div
+          initial={{ opacity: 0, y: 12 }}
+          animate={{ opacity: 1, y: 0 }}
+          transition={{ delay: 0.35 }}
+          className="bg-[#111827] border border-white/[0.08] rounded-2xl overflow-hidden shadow-[0_8px_32px_rgba(0,0,0,0.3)]"
+        >
+          <div className="p-4 border-b border-white/[0.08] bg-[#151E2D]">
+            <h3 className="text-xs font-mono font-bold text-[#94A3B8] uppercase tracking-wider">
+              Isolated Worktree Command Evidence
+            </h3>
+          </div>
+          <div className="divide-y divide-white/[0.08] font-mono text-xs">
+            {checks.map((chk, idx) => (
+              <div key={idx} className="p-4 space-y-2">
+                <div className="flex items-center justify-between gap-3">
+                  <span className="font-bold text-[#F8FAFC]">{chk.name}</span>
+                  <span
+                    className={`px-2.5 py-0.5 rounded-full font-bold ${
+                      chk.status === 'PASSED'
+                        ? 'text-[#18E6A8] bg-[#18E6A8]/10 border border-[#18E6A8]/20'
+                        : chk.status === 'FAILED'
+                        ? 'text-[#F05B68] bg-[#F05B68]/10 border border-[#F05B68]/20'
+                        : 'text-[#FBBF24] bg-[#FBBF24]/10 border border-[#FBBF24]/20'
+                    }`}
+                  >
+                    {chk.status}{chk.exit_code !== null && chk.exit_code !== undefined ? ` (exit ${chk.exit_code})` : ''}
+                  </span>
+                </div>
+                <div className="text-[#94A3B8]">$ {chk.command}</div>
+                {chk.output && (
+                  <pre className="p-3 bg-[#070B16] border border-white/[0.06] rounded-xl text-[11px] text-[#CBD5E1] whitespace-pre-wrap overflow-x-auto">
+                    {chk.output}
+                  </pre>
+                )}
+              </div>
+            ))}
+          </div>
+        </motion.div>
+      )}
     </div>
   );
 };

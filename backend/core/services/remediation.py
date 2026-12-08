@@ -227,8 +227,14 @@ class GitService:
             if not token:
                 failed_result = GitCommandResult("git push", "", "fatal: could not read Username for 'https://github.com'", 128, 0)
                 raise analyze_git_error(stage, failed_result)
-            remote_url = remote_url.replace("https://", f"https://oauth2:{token}@")
-            cls._run_git_cmd(workspace_path, ['remote', 'set-url', 'origin', remote_url], stage, logger)
+            import base64
+            auth_b64 = base64.b64encode(f"x-access-token:{token}".encode("utf-8")).decode("ascii")
+            cls._run_git_cmd(
+                workspace_path,
+                ['config', 'http.https://github.com/.extraheader', f'AUTHORIZATION: basic {auth_b64}'],
+                stage,
+                logger,
+            )
             
         if default_branch:
             logger.info(f"[{stage}] Verifying merge-base between HEAD and origin/{default_branch}")
@@ -374,49 +380,107 @@ class PatchApplicationService:
         logger.info("[PR] Pipeline started")
         vuln = patch.vulnerability
         repo = vuln.scan.repository
+
+        diff_text = (patch.diff_content or "").strip()
+        val_status = ((patch.ai_response_json or {}).get("validation") or {}).get("status")
+        if not diff_text or "@@" not in diff_text:
+            raise GitCommandError(
+                "validate_patch",
+                GitCommandResult("patch_check", "", "Patch diff is empty or invalid.", 1, 0),
+                "Patch Invalid",
+                "Cannot create Pull Request for an empty or malformed patch.",
+                "Patch diff is empty or invalid. Regenerate a valid AI patch before creating a PR.",
+                ["Generate a valid AI patch first."],
+                error_code="PATCH_INVALID",
+                retryable=False,
+            )
+        if patch.status == 'REJECTED' or val_status == 'FAILED':
+            raise GitCommandError(
+                "validate_patch",
+                GitCommandResult("patch_check", "", "Patch failed verification checks.", 1, 0),
+                "Validation Failed",
+                "Cannot create Pull Request because patch validation failed.",
+                "Patch validation failed. Fix or regenerate the patch so validation passes before opening a PR.",
+                ["Review validation output and regenerate patch."],
+                error_code="PATCH_VALIDATION_FAILED",
+                retryable=False,
+            )
+        if patch.status != 'VERIFIED' or val_status != 'VERIFIED':
+            raise GitCommandError(
+                "validate_patch",
+                GitCommandResult("patch_check", "", f"Patch validation status is '{val_status or 'NOT_RUN'}'.", 1, 0),
+                "Patch Unverified",
+                "Patch must pass isolated validation before creating a Pull Request.",
+                "Patch has not passed verification checks yet. Run validation first.",
+                ["Click Run Validation on the Validation tab."],
+                error_code="PATCH_NOT_VERIFIED",
+                retryable=False,
+            )
+
         workspace_base = "/tmp/securecode/workspaces"
         workspace_path = os.path.join(workspace_base, str(patch.id))
-        
+
         stage = "git_clone"
         try:
             os.makedirs(workspace_base, exist_ok=True)
             if os.path.exists(workspace_path):
                 shutil.rmtree(workspace_path)
-            
+
             from config.env import settings
-            token = settings.github_token
-            
-            if repo and repo.full_name:
+            from core.services.vcs import GitProvider
+
+            token = (settings.github_token or os.environ.get("GITHUB_TOKEN", "")).strip()
+            default_branch = vuln.scan.branch_name or repo.default_branch or "main"
+            clone_url = (getattr(repo, "clone_url", "") or "").strip()
+
+            if repo and repo.full_name and (not clone_url or "github.com" in clone_url.lower()):
                 headers = {"Authorization": f"Bearer {token}", "Accept": "application/vnd.github.v3+json"} if token else {}
                 try:
-                    repo_res = requests.get(f"https://api.github.com/repos/{repo.full_name}", headers=headers, timeout=5)
-                    default_branch = repo_res.json().get('default_branch', repo.default_branch) if repo_res.status_code == 200 else repo.default_branch
+                    repo_res = requests.get(f"https://api.github.com/repos/{repo.full_name}", headers=headers, timeout=8)
+                    if repo_res.status_code == 401:
+                        raise GitCommandError(
+                            stage,
+                            GitCommandResult("github_repo_lookup", "", "HTTP 401 Bad credentials", 401, 0),
+                            "Authentication Failed",
+                            "GitHub rejected GITHUB_TOKEN (401 Unauthorized).",
+                            "GitHub authentication failed. Update GITHUB_TOKEN with a valid token before creating a PR.",
+                            ["Configure a valid GITHUB_TOKEN in .env."],
+                            error_code="GITHUB_AUTH_FAILED",
+                            retryable=False,
+                        )
+                    if repo_res.status_code == 200:
+                        default_branch = repo_res.json().get('default_branch', default_branch)
+                except GitCommandError:
+                    raise
                 except Exception:
-                    default_branch = repo.default_branch
-                    
-                auth_url = f"https://oauth2:{token}@github.com/{repo.full_name}.git" if token else f"https://github.com/{repo.full_name}.git"
-                
-                logger.info(f"[{stage}] Cloning {repo.full_name} into {workspace_path}")
-                GitService._run_git_cmd(workspace_base, ['clone', auth_url, str(patch.id)], stage, logger)
-                
-                GitService._run_git_cmd(workspace_path, ['config', 'user.email', 'security@securecode.ai'], stage, logger)
-                GitService._run_git_cmd(workspace_path, ['config', 'user.name', 'SecureCode AI'], stage, logger)
-                
-                GitService._run_git_cmd(workspace_path, ['fetch', 'origin', '--prune'], stage, logger)
-                GitService._run_git_cmd(workspace_path, ['checkout', default_branch], stage, logger)
-                GitService._run_git_cmd(workspace_path, ['pull', 'origin', default_branch], stage, logger)
-                
-                patch.ai_response_json = patch.ai_response_json or {}
-                patch.ai_response_json["_default_branch"] = default_branch
-            else:
-                raise Exception("Repository full_name is missing")
-                
+                    pass
+                clone_url = clone_url or f"https://github.com/{repo.full_name}.git"
+
+            if not clone_url:
+                raise ValueError("Repository clone_url and full_name are missing.")
+
+            logger.info(f"[{stage}] Cloning {redact_secrets(clone_url)} into {workspace_path}")
+            try:
+                GitProvider().clone(clone_url, workspace_path, branch=default_branch)
+            except Exception as clone_exc:
+                raise analyze_git_error(
+                    stage,
+                    GitCommandResult("git clone", "", redact_secrets(str(clone_exc)), 128, 0),
+                ) from clone_exc
+
+            GitService._run_git_cmd(workspace_path, ['config', 'user.email', 'security@securecode.ai'], stage, logger)
+            GitService._run_git_cmd(workspace_path, ['config', 'user.name', 'SecureCode AI'], stage, logger)
+
+            patch.ai_response_json = patch.ai_response_json or {}
+            patch.ai_response_json["_default_branch"] = default_branch
+
         except Exception as e:
             if isinstance(e, GitCommandError):
                 raise e
-            failed_res = GitCommandResult("workspace_setup", "", str(e), 1, 0)
-            raise GitCommandError("workspace_setup", failed_res, "Repository Errors", "Failed to clone repository", str(e), ["Check network and GITHUB_TOKEN permissions."])
-            
+            safe_err = redact_secrets(str(e))
+            failed_res = GitCommandResult("workspace_setup", "", safe_err, 1, 0)
+            raise GitCommandError("workspace_setup", failed_res, "Repository Errors", "Failed to clone repository", safe_err, ["Check repository URL and GITHUB_TOKEN permissions."])
+
         GitVerificationService.verify_repository(workspace_path, logger)
         GitVerificationService.verify_authentication(workspace_path, logger)
 
@@ -425,59 +489,51 @@ class PatchApplicationService:
         patch.save(update_fields=['branch_name'])
 
         stage = "apply_patch"
-        logger.info(f"[{stage}] Applying patch to workspace")
+        logger.info(f"[{stage}] Applying verified unified diff to workspace")
         try:
-            file_abs_path = os.path.join(workspace_path, vuln.file_path.lstrip('/'))
-            if patch.ai_response_json:
-                patched_code = None
-                if patch.ai_response_json.get('metadata', {}).get('status') == 'fallback' and patch.ai_response_json.get('fallback_fix'):
-                    patched_code = patch.ai_response_json['fallback_fix']['after']
-                else:
-                    patched_code = patch.ai_response_json.get('patch')
-                    
-                if patched_code:
-                    with open(file_abs_path, 'r') as f:
-                        lines = f.readlines()
-                    
-                    start_idx = max(0, vuln.line_start - 1)
-                    end_idx = min(len(lines), vuln.line_end)
-                    
-                    new_lines = lines[:start_idx] + [patched_code + "\n"] + lines[end_idx:]
-                    
-                    os.makedirs(os.path.dirname(file_abs_path), exist_ok=True)
-                    with open(file_abs_path, 'w') as f:
-                        f.writelines(new_lines)
-                else:
-                    diff = patch.diff_content
-                    if diff and "--- a/file" in diff and "vulnerable code" in diff:
-                        raise Exception("This patch was generated using an older fallback mechanism and cannot be applied. Please regenerate the patch.")
-                    
-                    diff_path = os.path.join(workspace_path, 'fix.patch')
-                    with open(diff_path, 'w') as f:
-                        f.write(diff)
-                    target_file = vuln.file_path.lstrip('/')
-                    with open(diff_path, 'r') as f:
-                        subprocess.run(['patch', '--force', target_file], cwd=workspace_path, stdin=f, check=True, capture_output=True)
-        except subprocess.CalledProcessError as e:
-            failed_res = GitCommandResult("patch", e.stdout.decode(), e.stderr.decode(), e.returncode, 0)
-            raise analyze_git_error(stage, failed_res)
+            diff_input = diff_text if diff_text.endswith("\n") else diff_text + "\n"
+            chk = subprocess.run(
+                ['git', '-C', workspace_path, 'apply', '--check', '-'],
+                input=diff_input,
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            if chk.returncode != 0:
+                raise analyze_git_error(
+                    stage,
+                    GitCommandResult("git apply --check", chk.stdout, chk.stderr, chk.returncode, 0),
+                )
+            app = subprocess.run(
+                ['git', '-C', workspace_path, 'apply', '-'],
+                input=diff_input,
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            if app.returncode != 0:
+                raise analyze_git_error(
+                    stage,
+                    GitCommandResult("git apply", app.stdout, app.stderr, app.returncode, 0),
+                )
+        except GitCommandError:
+            raise
         except Exception as e:
-            failed_res = GitCommandResult("file_write", "", str(e), 1, 0)
-            raise GitCommandError(stage, failed_res, "Repository Errors", "Failed to apply patch to file", str(e), [])
+            safe_err = redact_secrets(str(e))
+            failed_res = GitCommandResult("git apply", "", safe_err, 1, 0)
+            raise GitCommandError(stage, failed_res, "Patch Apply Failed", "Failed to apply patch to file", safe_err, ["Regenerate the patch against the latest branch."], retryable=False)
 
         GitVerificationService.verify_patch(workspace_path, logger)
 
         commit_sha = CommitService.create_commit(workspace_path, vuln, logger)
         patch.commit_sha = commit_sha
         patch.save(update_fields=['commit_sha'])
-        
-        default_branch = patch.ai_response_json.get('_default_branch') if patch.ai_response_json else None
+
         final_branch = GitService.push_branch(workspace_path, branch_name, default_branch, logger)
-        
         if final_branch != branch_name:
             patch.branch_name = final_branch
             patch.save(update_fields=['branch_name'])
-        
+
         return workspace_path
 
 
@@ -487,33 +543,53 @@ class GitHubApiService:
         stage = "github_pr_create"
         vuln = patch.vulnerability
         repo = vuln.scan.repository
-        
+
+        clone_url = (getattr(repo, "clone_url", "") or "").strip()
+        if clone_url and "github.com" not in clone_url.lower():
+            failed_res = GitCommandResult("github_api", "", "Non-GitHub remote cannot open GitHub PR.", 1, 0)
+            raise GitCommandError(
+                stage,
+                failed_res,
+                "GitHub Remote Required",
+                "Branch & commit were pushed to the Git remote, but GitHub PR API only applies to github.com repositories.",
+                f"Branch '{patch.branch_name}' (commit {patch.commit_sha}) was pushed to '{redact_secrets(clone_url)}', which is not a GitHub remote.",
+                ["Connect a GitHub repository with valid GITHUB_TOKEN to open a GitHub Pull Request."],
+                error_code="GITHUB_REMOTE_REQUIRED",
+                retryable=False,
+            )
+
         logger.info(f"[{stage}] Creating PR via GitHub API")
         from config.env import settings
-        token = settings.github_token
+        token = (settings.github_token or os.environ.get("GITHUB_TOKEN", "")).strip()
         if not token:
-            failed_res = GitCommandResult("github_api", "", "GITHUB_TOKEN is missing", 1, 0)
-            raise GitCommandError(stage, failed_res, "Authentication Failed", "GitHub Personal Access Token is missing.", "GitHub API requires authentication.", ["Configure GITHUB_TOKEN environment variable."])
-            
+            failed_res = GitCommandResult("github_api", "", "GITHUB_TOKEN is missing", 401, 0)
+            raise GitCommandError(stage, failed_res, "Authentication Failed", "GitHub Personal Access Token is missing.", "GitHub API requires authentication.", ["Configure GITHUB_TOKEN environment variable."], error_code="GITHUB_AUTH_FAILED", retryable=False)
+
         headers = {
             "Authorization": f"Bearer {token}",
             "Accept": "application/vnd.github.v3+json"
         }
-        
+
         try:
-            repo_res = requests.get(f"https://api.github.com/repos/{repo.full_name}", headers=headers, timeout=5)
+            repo_res = requests.get(f"https://api.github.com/repos/{repo.full_name}", headers=headers, timeout=8)
+            if repo_res.status_code == 401:
+                raise GitCommandError(stage, GitCommandResult("GET repo", "", "HTTP 401 Bad credentials", 401, 0), "Authentication Failed", "GitHub rejected GITHUB_TOKEN.", "GitHub authentication failed (401 Unauthorized).", ["Provide a valid GITHUB_TOKEN with repo scope."], error_code="GITHUB_AUTH_FAILED", retryable=False)
+            if repo_res.status_code == 403:
+                raise GitCommandError(stage, GitCommandResult("GET repo", "", "HTTP 403 Forbidden", 403, 0), "Permission Denied", "GITHUB_TOKEN lacks repository access.", "GitHub rejected access (403 Forbidden).", ["Ensure GITHUB_TOKEN has repo/pull_requests permissions."], error_code="GITHUB_PERMISSION_DENIED", retryable=False)
             if repo_res.status_code == 200:
                 base_branch = repo_res.json().get('default_branch', repo.default_branch)
             else:
                 base_branch = repo.default_branch
+        except GitCommandError:
+            raise
         except requests.exceptions.RequestException:
             base_branch = repo.default_branch
-            
+
         head_branch = patch.branch_name
 
         try:
             pulls_url = f"https://api.github.com/repos/{repo.full_name}/pulls?state=open&head={head_branch}"
-            pulls_res = requests.get(pulls_url, headers=headers, timeout=5)
+            pulls_res = requests.get(pulls_url, headers=headers, timeout=8)
             if pulls_res.status_code == 200 and pulls_res.json():
                 logger.info(f"[{stage}] PR already exists for {head_branch}")
                 return pulls_res.json()[0]
@@ -523,7 +599,7 @@ class GitHubApiService:
         ai_meta = patch.ai_response_json or {}
         pr_title = ai_meta.get("pr_title") or f"fix(security): resolve {vuln.title}"
         pr_description = ai_meta.get("pr_description") or patch.explanation
-        
+
         url = f"https://api.github.com/repos/{repo.full_name}/pulls"
         data = {
             "title": pr_title,
@@ -531,29 +607,47 @@ class GitHubApiService:
             "head": head_branch,
             "base": base_branch
         }
-        
+
         start_time = time.time()
-        logger.info(f"[{stage}] Request Payload: {data}")
+        logger.info(f"[{stage}] Request Payload prepared for {repo.full_name} ({head_branch} -> {base_branch})")
         try:
             response = requests.post(url, headers=headers, json=data, timeout=15)
             duration_ms = int((time.time() - start_time) * 1000)
-            
+
             if response.status_code == 201:
                 logger.info(f"[{stage}] PR created successfully in {duration_ms}ms")
                 return response.json()
             else:
-                logger.error(f"[{stage}] GitHub API returned {response.status_code}: {response.text}")
-                failed_res = GitCommandResult(f"POST {url}", response.text, f"HTTP {response.status_code}", response.status_code, duration_ms)
-                
+                safe_body = redact_secrets(response.text[:400])
+                logger.error(f"[{stage}] GitHub API returned {response.status_code}: {safe_body}")
+                failed_res = GitCommandResult(f"POST {url}", safe_body, f"HTTP {response.status_code}", response.status_code, duration_ms)
+
                 category = "GitHub API Errors"
                 reason = "Failed to create Pull Request."
-                human_message = f"GitHub API rejected the request."
+                human_message = f"GitHub API rejected the Pull Request request (HTTP {response.status_code})."
                 possible_fixes = ["Check repository permissions.", "Ensure branch was pushed successfully."]
-                
-                if response.status_code == 404:
+                err_code = "GITHUB_PR_FAILED"
+                retryable = response.status_code >= 500
+
+                if response.status_code == 401:
+                    category = "Authentication Failed"
+                    err_code = "GITHUB_AUTH_FAILED"
+                    reason = "Invalid or expired GitHub token."
+                    human_message = "GitHub rejected authentication (401 Unauthorized). Check GITHUB_TOKEN."
+                    possible_fixes = ["Configure a valid GITHUB_TOKEN with repo scope."]
+                elif response.status_code == 403:
+                    category = "Permission Denied"
+                    err_code = "GITHUB_PERMISSION_DENIED"
+                    reason = "GitHub token lacks permission to create pull requests."
+                    human_message = "GitHub denied Pull Request creation (403 Forbidden)."
+                    possible_fixes = ["Grant 'Contents' and 'Pull requests' write permissions to GITHUB_TOKEN."]
+                elif response.status_code == 404:
+                    err_code = "REPOSITORY_NOT_FOUND"
                     reason = "Repository not found or access denied."
+                    human_message = f"GitHub repository '{repo.full_name}' not found or inaccessible."
                     possible_fixes = ["Check GITHUB_TOKEN permissions.", "Verify repository exists."]
                 elif response.status_code == 422:
+                    err_code = "PR_VALIDATION_FAILED"
                     try:
                         error_json = response.json()
                         reason = "Validation Failed"
@@ -569,19 +663,20 @@ class GitHubApiService:
                             human_message = error_json.get("message", "Validation Failed")
                     except ValueError:
                         pass
-                    
+
                     possible_fixes = [
                         f"Head Branch: {head_branch}",
                         f"Base Branch: {base_branch}",
                         "Check if branch exists remotely."
                     ]
-                        
-                raise GitCommandError(stage, failed_res, category, reason, human_message, possible_fixes)
-                
+
+                raise GitCommandError(stage, failed_res, category, reason, human_message, possible_fixes, error_code=err_code, retryable=retryable)
+
         except requests.exceptions.RequestException as e:
             duration_ms = int((time.time() - start_time) * 1000)
-            logger.error(f"[{stage}] Network error calling GitHub API: {str(e)}")
-            failed_res = GitCommandResult(f"POST {url}", "", str(e), 1, duration_ms)
+            safe_err = redact_secrets(str(e))
+            logger.error(f"[{stage}] Network error calling GitHub API: {safe_err}")
+            failed_res = GitCommandResult(f"POST {url}", "", safe_err, 1, duration_ms)
             raise GitCommandError(stage, failed_res, "Network Errors", "Failed to connect to GitHub API.", "Network error occurred while calling GitHub.", ["Check internet connection."])
 
 
@@ -589,44 +684,53 @@ class PullRequestPreviewService:
     @staticmethod
     def generate_preview(patch: Patch, logger: logging.Logger) -> dict:
         github_response = GitHubApiService.create_pull_request(patch, logger)
-        
+        pr_url = github_response.get("html_url")
+        if not pr_url:
+            raise GitCommandError(
+                "github_pr_create",
+                GitCommandResult("POST pulls", str(github_response), "Missing html_url in GitHub response", 1, 0),
+                "GitHub API Errors",
+                "GitHub did not return a Pull Request URL.",
+                "GitHub API response did not include html_url.",
+                ["Check GitHub API response logs."],
+                error_code="GITHUB_PR_FAILED",
+                retryable=True,
+            )
+
         vuln = patch.vulnerability
         repo = vuln.scan.repository
-        
+
         ai_meta = patch.ai_response_json or {}
-        is_fallback = ai_meta.get("metadata", {}).get("status") == "fallback"
-        
         additions = 0
         deletions = 0
         if patch.diff_content:
             additions = len([line for line in patch.diff_content.split('\n') if line.startswith('+') and not line.startswith('+++')])
             deletions = len([line for line in patch.diff_content.split('\n') if line.startswith('-') and not line.startswith('---')])
-            
+
         validation = ai_meta.get("validation", {})
-        
+
         preview = {
             "repository": repo.full_name,
-            "base_branch": repo.default_branch,
+            "base_branch": github_response.get("base", {}).get("ref") or repo.default_branch,
             "new_branch": patch.branch_name,
             "commit_sha": patch.commit_sha,
-            "commit_message": f"fix(security): {vuln.title}",
+            "commit_message": ai_meta.get("commit_message") or f"fix(security): {vuln.title}",
             "pr_title": github_response.get("title"),
             "pr_description": github_response.get("body"),
             "pr_number": github_response.get("number"),
-            "pr_url": github_response.get("html_url"),
+            "pr_url": pr_url,
             "github_response": github_response,
-            "files_changed": 1,
+            "files_changed": len(ai_meta.get("files_modified") or []) or 1,
             "additions": additions,
             "deletions": deletions,
-            "risk_reduced_from": 94,
-            "risk_reduced_to": 12,
-            "confidence": "High" if not is_fallback else "Medium",
+            "confidence": ai_meta.get("confidence"),
             "validation_status": validation,
-            "diff_content": patch.diff_content
+            "diff_content": patch.diff_content,
         }
-        
+
         patch.pr_preview_data = preview
+        patch.pull_request_url = pr_url
         patch.status = 'PR_OPENED'
         patch.save()
-        
+
         return preview

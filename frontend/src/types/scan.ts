@@ -72,12 +72,26 @@ export interface Vulnerability {
   created_at: string;
 }
 
+export interface ValidationCheckResult {
+  name: string;
+  command: string;
+  status: 'PASSED' | 'FAILED' | 'NOT_RUN';
+  passed: boolean | null;
+  exit_code: number | null;
+  duration_ms?: number;
+  output?: string;
+}
+
 export interface PatchValidation {
+  patch_apply_passed?: boolean | null;
   semgrep_passed: boolean | null;
   bandit_passed: boolean | null;
   syntax_passed: boolean | null;
   compilation_passed: boolean | null;
-  status?: 'VERIFIED' | 'FAILED' | 'NOT_RUN' | 'UNKNOWN';
+  tests_passed?: boolean | null;
+  status?: 'VERIFIED' | 'FAILED' | 'NOT_RUN' | 'RUNNING' | 'UNKNOWN';
+  total_duration_ms?: number;
+  checks?: ValidationCheckResult[];
 }
 
 export interface FallbackFix {
