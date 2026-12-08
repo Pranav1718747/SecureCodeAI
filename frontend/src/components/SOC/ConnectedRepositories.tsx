@@ -173,17 +173,11 @@ export const ConnectedRepositories: React.FC<ConnectedRepositoriesProps> = ({
               },
             };
 
-            const mockScores = [92, 78, 85, 96, 68];
-            const mockCriticals = [3, 1, 0, 2, 5];
-            const mockHighs = [5, 3, 2, 1, 8];
-            const mockMediums = [8, 6, 4, 3, 12];
-            const mockLows = [12, 9, 6, 5, 15];
-
-            const score = repo.security_score ?? mockScores[idx % mockScores.length];
-            const criticalCount = mockCriticals[idx % mockCriticals.length];
-            const highCount = mockHighs[idx % mockHighs.length];
-            const mediumCount = mockMediums[idx % mockMediums.length];
-            const lowCount = mockLows[idx % mockLows.length];
+            const score = repo.security_score ?? 0;
+            const criticalCount = (repo as any).critical_count ?? 0;
+            const highCount = (repo as any).high_count ?? 0;
+            const mediumCount = (repo as any).medium_count ?? 0;
+            const lowCount = (repo as any).low_count ?? 0;
 
             const isScanningThis = scanningRepoId === repo.id;
 

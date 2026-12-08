@@ -3,8 +3,13 @@ import { Patch } from '../types/scan';
 import { PaginatedResponse } from '../types/repository';
 
 export const patchService = {
-  getPatches: async (vulnId?: string): Promise<PaginatedResponse<Patch>> => {
-    const url = vulnId ? `/patches/?vulnerability_id=${vulnId}` : '/patches/';
+  getPatches: async (vulnId?: string, scanId?: string): Promise<PaginatedResponse<Patch>> => {
+    const params = new URLSearchParams();
+    if (vulnId) params.set('vulnerability_id', vulnId);
+    if (scanId) params.set('scan_id', scanId);
+    params.set('page_size', '200');
+    const qs = params.toString();
+    const url = qs ? `/patches/?${qs}` : '/patches/';
     const response = await api.get<PaginatedResponse<Patch>>(url);
     return response.data;
   },
@@ -35,15 +40,23 @@ export const patchService = {
             breaking_change: data.risk_reduction !== 'Low',
             files_modified: [],
             validation: data.validation || {
-              semgrep_passed: true,
-              bandit_passed: true,
-              syntax_passed: true,
-              compilation_passed: true
+              semgrep_passed: null,
+              bandit_passed: null,
+              syntax_passed: null,
+              compilation_passed: null,
+              status: 'NOT_RUN'
             },
             commit_message: 'Security Fix',
             pr_title: 'AI Generated Security Patch',
             pr_description: data.explanation,
-            fallback_fix: data.fallback_patch
+            fallback_fix: data.fallback_patch,
+            metadata: data.metadata || {
+              status: data.status || 'success',
+              source: data.source || 'openrouter',
+              provider: data.source || 'openrouter',
+              retry_count: data.retry_count || 0,
+              model_id: data.metadata?.model_id,
+            }
           }
         };
       } else if (data.fallback_used) {
@@ -77,7 +90,10 @@ export const patchService = {
       }
     }
     
-    // Legacy support
+    // Legacy support (ensure id is normalized if backend sent patch_id)
+    if (data && !data.id && data.patch_id) {
+      return { ...data, id: data.patch_id };
+    }
     return data;
   },
 

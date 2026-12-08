@@ -142,10 +142,28 @@ const WorkspaceLayout = ({ scanId }: { scanId: string }) => {
         if (prev && vulnerabilities.some((v) => v.id === prev.id)) {
           return prev;
         }
+        try {
+          const savedId = window.sessionStorage.getItem(`securecode.selectedVuln.${scanId}`);
+          if (savedId) {
+            const matched = vulnerabilities.find((v) => v.id === savedId);
+            if (matched) return matched;
+          }
+        } catch {
+          // ignore storage unavailability
+        }
         return vulnerabilities[0];
       });
     }
   }, [scanId, vulnerabilitiesScanId, vulnerabilities]);
+
+  useEffect(() => {
+    if (!scanId || !selectedVuln?.id) return;
+    try {
+      window.sessionStorage.setItem(`securecode.selectedVuln.${scanId}`, selectedVuln.id);
+    } catch {
+      // ignore storage unavailability
+    }
+  }, [scanId, selectedVuln?.id]);
 
   useEffect(() => {
     let cancelled = false;
@@ -160,7 +178,7 @@ const WorkspaceLayout = ({ scanId }: { scanId: string }) => {
       if (vulnerabilitiesScanId !== scanId) {
         dispatch(fetchVulnerabilities(scanId));
       }
-      patchService.getPatches().then((patchesData) => {
+      patchService.getPatches(undefined, scanId).then((patchesData) => {
         if (cancelled) return;
         const patchesMap: Record<string, Patch> = {};
         patchesData.results.forEach((p) => {
@@ -199,7 +217,7 @@ const WorkspaceLayout = ({ scanId }: { scanId: string }) => {
       }));
     } catch (err: any) {
       setGenerationError(
-        err.response?.data?.error || err.message || 'Network error while generating patch'
+        err.response?.data || err.message || 'Network error while generating patch'
       );
     } finally {
       setIsGeneratingPatch(false);
@@ -207,7 +225,7 @@ const WorkspaceLayout = ({ scanId }: { scanId: string }) => {
   };
 
   const handleCreatePR = async () => {
-    if (!patch || isCreatingPR) return;
+    if (!patch || !patch.id || isCreatingPR) return;
     setIsCreatingPR(true);
     setGenerationError(null);
     try {

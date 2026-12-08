@@ -59,16 +59,18 @@ services:
         sync: false
       - key: DEFAULT_FROM_EMAIL
         sync: false
+      - key: LLM_PROVIDER
+        value: "openrouter"
+      - key: OPENROUTER_API_KEY
+        sync: false
+      - key: OPENROUTER_MODEL
+        value: "openai/gpt-4o-mini"
+      - key: LLM_MODEL_ID
+        value: "openai/gpt-4o-mini"
       - key: GROQ_API_KEY
         sync: false
       - key: GROQ_MODEL
         value: "qwen/qwen3.8-27b"
-      - key: LLM_MODEL_ID
-        value: "qwen/qwen3.8-27b"
-      - key: OPENROUTER_API_KEY
-        sync: false
-      - key: LLM_PROVIDER
-        sync: false
       - key: AI_MAX_FILES_PER_SCAN
         value: "24"
       - key: AI_WALL_CLOCK_BUDGET_SECONDS

@@ -3,7 +3,7 @@
 Generates autofix git diffs for identified vulnerabilities using LLMs.
 """
 
-from typing import Any, List, Dict
+from typing import Any, List, Dict, Optional
 import structlog
 from pydantic import BaseModel, Field
 
@@ -14,10 +14,11 @@ logger = structlog.get_logger(__name__)
 
 
 class PatchValidation(BaseModel):
-    semgrep_passed: bool = Field(default=False)
-    bandit_passed: bool = Field(default=False)
-    syntax_passed: bool = Field(default=False)
-    compilation_passed: bool = Field(default=False)
+    semgrep_passed: Optional[bool] = Field(default=None)
+    bandit_passed: Optional[bool] = Field(default=None)
+    syntax_passed: Optional[bool] = Field(default=None)
+    compilation_passed: Optional[bool] = Field(default=None)
+    status: str = Field(default="NOT_RUN")
 
 
 class PatchResponse(BaseModel):
@@ -73,7 +74,8 @@ You MUST NEVER rewrite unrelated code. Keep the patch minimal and surgical. You 
 {redact_secrets(code_context)}
 ```
 
-Generate a secure replacement for the vulnerable lines, and provide a unified Git diff. 
+Generate a secure replacement for the vulnerable code, using the exact library APIs and DB placeholder style shown in the context (for example, `?` for `sqlite3`), including any directly coupled lines such as cursor execution calls, and preserving exact indentation.
+Provide a syntactically valid unified Git diff (`diff --git a/{file_path} b/{file_path}`, `--- a/{file_path}`, `+++ b/{file_path}`, accurate `@@ -old_start,old_count +new_start,new_count @@` hunk headers, and real unchanged context lines from the code above).
 Output your response as structured JSON matching the provided schema exactly.
 """
         try:
@@ -112,7 +114,10 @@ Output your response as structured JSON matching the provided schema exactly.
             return fallback, {
                 "status": "fallback",
                 "source": "deterministic",
-                "reason": f"Groq unavailable ({e.error_code}) after {e.retry_count} retries: {safe_err}",
+                "provider": self.provider,
+                "error_code": e.error_code,
+                "retryable": getattr(e, "is_retryable_failure", False),
+                "reason": f"{self.provider.upper()} unavailable ({e.error_code}) after {e.retry_count} retries: {safe_err}",
                 "retry_count": e.retry_count,
             }
 

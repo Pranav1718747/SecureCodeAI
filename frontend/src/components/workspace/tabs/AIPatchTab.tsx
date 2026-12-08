@@ -145,24 +145,39 @@ const AIPatchTabContent = ({
 
   // 2. Error State
   if (error && !isGenerating && !patch) {
+    const errorObj = typeof error === 'object' && error !== null ? error : null;
+    const errorCode = errorObj?.error_code;
+    const errorRetryable = errorObj?.retryable !== false;
+    const errorTitle =
+      errorCode === 'INSUFFICIENT_QUOTA'
+        ? 'AI Provider Quota Exhausted'
+        : errorCode === 'INVALID_API_KEY'
+        ? 'Invalid AI Provider API Key'
+        : errorCode === 'MODEL_NOT_FOUND'
+        ? 'Configured AI Model Unavailable'
+        : errorCode
+        ? 'AI Patch Generation Failed'
+        : 'Network Error';
     const errorString =
       typeof error === 'string'
         ? error
-        : error?.human_message || error?.reason || error?.message || 'An error occurred during patch generation';
+        : errorObj?.human_message || errorObj?.message || errorObj?.reason || errorObj?.error || 'An error occurred during patch generation';
     return (
       <div className="flex flex-col items-center justify-center h-full bg-[#070B16] p-8 font-sans">
         <div className="max-w-md w-full bg-[#F05B68]/10 border border-[#F05B68]/20 rounded-2xl p-8 text-center shadow-[0_8px_32px_rgba(0,0,0,0.36)]">
           <AlertTriangle className="h-12 w-12 text-[#F05B68] mx-auto mb-4" />
-          <h2 className="text-base font-bold text-[#F05B68] mb-2">Network Error</h2>
+          <h2 className="text-base font-bold text-[#F05B68] mb-2">{errorTitle}</h2>
           <p className="text-xs text-[#F05B68]/80 mb-6 leading-relaxed">{errorString}</p>
-          <div className="flex gap-4 justify-center">
-            <button
-              onClick={onGenerate}
-              className="px-5 py-2.5 bg-[#F05B68]/20 hover:bg-[#F05B68]/30 text-[#F05B68] rounded-xl font-mono text-xs font-bold transition-colors border border-[#F05B68]/30"
-            >
-              Retry
-            </button>
-          </div>
+          {errorRetryable && (
+            <div className="flex gap-4 justify-center">
+              <button
+                onClick={onGenerate}
+                className="px-5 py-2.5 bg-[#F05B68]/20 hover:bg-[#F05B68]/30 text-[#F05B68] rounded-xl font-mono text-xs font-bold transition-colors border border-[#F05B68]/30"
+              >
+                Retry
+              </button>
+            </div>
+          )}
         </div>
       </div>
     );
@@ -425,9 +440,9 @@ const AIPatchTabContent = ({
                 <Wand2 className="h-3.5 w-3.5 text-[#18E6A8]" /> AI Model:{' '}
                 {isFallback
                   ? 'Fallback Engine'
-                  : patch?.ai_response_json
-                  ? 'llama-3.3-70b-versatile'
-                  : 'Unknown'}
+                  : (patch?.ai_response_json as any)?.metadata?.model_id ||
+                    patch?.suggested_by_agent ||
+                    'Configured LLM'}
               </span>
               <span className="flex items-center gap-1.5">
                 <CheckCircle2 className="h-3.5 w-3.5 text-[#18E6A8]" /> Verification Status:{' '}
@@ -575,8 +590,8 @@ const AIPatchTabContent = ({
         )}
       </div>
 
-      {/* Fallback Fix Section */}
-      {fallbackFix && (
+      {/* Fallback Fix Section — shown only when fallback patch is active */}
+      {isFallback && fallbackFix && (
         <div className="shrink-0 p-6 bg-[#070B16] border-t border-white/[0.08] font-sans">
           <div className="bg-[#111827] border border-white/[0.08] rounded-2xl overflow-hidden shadow-[0_8px_32px_rgba(0,0,0,0.36)]">
             <div className="p-4 border-b border-white/[0.08] flex items-center justify-between bg-[#151E2D]">
