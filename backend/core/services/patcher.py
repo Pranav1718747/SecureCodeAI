@@ -2,7 +2,11 @@
 
 import os
 import re
+import tempfile
 import structlog
+from django.utils import timezone
+from ai.agents.base import AgentInvocationError
+from ai.utils.redaction import redact_secrets
 from core.models import Patch, Vulnerability
 from accounts.models import User
 
@@ -74,6 +78,71 @@ def _normalize_unified_diff(diff_text: str, file_path: str) -> str:
     return out
 
 
+def _validate_real_diff_payload(diff_text: str, target_file_path: str) -> None:
+    """Reject empty diffs, explanatory prose pretending to be diffs, wrong-file diffs, and no-ops."""
+    text = (diff_text or "").strip()
+    if not text or "@@" not in text:
+        raise PatchGenerationError(
+            message="LLM returned an empty or malformed patch without unified diff hunks.",
+            error_code="INVALID_PATCH_OUTPUT",
+            retryable=True,
+        )
+
+    lines = text.splitlines()
+    hunk_headers = [l for l in lines if re.match(r"^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@", l)]
+    if not hunk_headers:
+        raise PatchGenerationError(
+            message="LLM response did not contain a valid unified diff hunk header.",
+            error_code="INVALID_PATCH_OUTPUT",
+            retryable=True,
+        )
+
+    removed = [l[1:] for l in lines if l.startswith("-") and not l.startswith("--- ")]
+    added = [l[1:] for l in lines if l.startswith("+") and not l.startswith("+++ ")]
+    if not removed and not added:
+        raise PatchGenerationError(
+            message="Generated diff contains no code additions or deletions.",
+            error_code="INVALID_PATCH_OUTPUT",
+            retryable=True,
+        )
+    if removed == added:
+        raise PatchGenerationError(
+            message="Generated patch makes no actual code changes.",
+            error_code="INVALID_PATCH_OUTPUT",
+            retryable=True,
+        )
+
+    if any(marker in text for marker in ("# Fallback fixed code", "fallback fix")):
+        raise PatchGenerationError(
+            message="Generated patch contained forbidden fallback placeholder text.",
+            error_code="INVALID_PATCH_OUTPUT",
+            retryable=True,
+        )
+
+    clean_target = (target_file_path or "").lstrip("./")
+    target_name = os.path.basename(clean_target)
+    diff_files: list[str] = []
+    for l in lines:
+        if l.startswith("--- ") or l.startswith("+++ "):
+            p = l[4:].strip().split("\t")[0]
+            if p == "/dev/null":
+                continue
+            if p.startswith(("a/", "b/")):
+                p = p[2:]
+            diff_files.append(p.lstrip("./"))
+    if diff_files and clean_target:
+        matches_target = any(
+            df == clean_target or (target_name and os.path.basename(df) == target_name)
+            for df in diff_files
+        )
+        if not matches_target:
+            raise PatchGenerationError(
+                message=f"Generated patch targets unexpected file ({', '.join(diff_files)}) instead of {clean_target}.",
+                error_code="INVALID_PATCH_OUTPUT",
+                retryable=True,
+            )
+
+
 class GitPatchService:
     @staticmethod
     def generate_patch(vulnerability: Vulnerability):
@@ -100,104 +169,105 @@ class GitPatchService:
             else:
                 logger.warning("vulnerable_file_not_found", path=full_path)
         
-        # Fallback to persisted repository context before single-line snippet
+        # Fallback to cloned repo source or persisted repository context before single-line snippet
+        if not code_context and getattr(repo, "clone_url", ""):
+            clone_url = (repo.clone_url or "").strip()
+            if clone_url.startswith(("http://", "https://", "file://", "/")):
+                try:
+                    from core.services.vcs import GitProvider
+
+                    with tempfile.TemporaryDirectory(prefix="scai_ctx_") as tmp_repo:
+                        branch = vulnerability.scan.branch_name or repo.default_branch
+                        GitProvider().clone(clone_url, tmp_repo, branch=branch)
+                        cand_path = os.path.join(tmp_repo, vulnerability.file_path.lstrip("/"))
+                        if os.path.exists(cand_path):
+                            with open(cand_path, "r", encoding="utf-8", errors="replace") as f:
+                                lines = f.readlines()
+                                start_line = max(0, vulnerability.line_start - 101)
+                                end_line = min(len(lines), vulnerability.line_end + 100)
+                                code_context = "".join(lines[start_line:end_line])
+                except Exception as ctx_exc:
+                    logger.info("patcher.repo_context_clone_skipped", reason=redact_secrets(str(ctx_exc))[:160])
+
         if not code_context:
             code_context = (getattr(vulnerability, "code_context", "") or "").strip() or vulnerability.snippet
 
-        # 2. Invoke AI Agent
+        # 2. Invoke AI Agent cleanly without any fabricated fallback patches
         agent = PatchAgent()
-        response, metadata = agent.generate_patch(
-            vulnerability_title=vulnerability.title,
-            description=vulnerability.description,
-            severity=vulnerability.severity,
-            cwe_id=vulnerability.cwe_id or "Unknown",
-            owasp_category=vulnerability.owasp_category or "Unknown",
-            file_path=vulnerability.file_path,
-            line_number=vulnerability.line_start,
-            code_context=code_context
-        )
-
-        if metadata.get("status") != "success":
+        try:
+            response, metadata = agent.generate_patch(
+                vulnerability_title=vulnerability.title,
+                description=vulnerability.description,
+                severity=vulnerability.severity,
+                cwe_id=vulnerability.cwe_id or "Unknown",
+                owasp_category=vulnerability.owasp_category or "Unknown",
+                file_path=vulnerability.file_path,
+                line_number=vulnerability.line_start,
+                code_context=code_context,
+            )
+        except AgentInvocationError as e:
             raise PatchGenerationError(
-                message=metadata.get("reason", "LLM provider failed to generate patch."),
+                message=redact_secrets(str(e)),
+                error_code=e.error_code,
+                retryable=getattr(e, "is_retryable_failure", False),
+                provider=agent.provider,
+            ) from e
+
+        if response is None or metadata.get("status") != "success":
+            raise PatchGenerationError(
+                message=redact_secrets(metadata.get("reason", "LLM provider failed to generate patch.")),
                 error_code=metadata.get("error_code", "AI_PATCH_FAILED"),
                 retryable=metadata.get("retryable", True),
                 provider=metadata.get("provider", agent.provider),
             )
-        
-        # 3. Real Validation Logic (never fabricate True for unexecuted checks)
-        compilation_passed = None
-        bandit_passed = None
-        semgrep_passed = None
-        syntax_passed = None
-        is_fallback = metadata.get("status") != "success"
-
-        if not is_fallback and response.patch:
-            target_ext = os.path.splitext(vulnerability.file_path or "")[1].lower()
-            if target_ext == ".py" or vulnerability.file_path.endswith(".py"):
-                import textwrap
-                dedented_patch = textwrap.dedent(response.patch)
-                try:
-                    import ast
-                    ast.parse(dedented_patch)
-                    syntax_passed = True
-                except SyntaxError:
-                    syntax_passed = False
-
-                try:
-                    from core.services.verifier import SandboxVerificationService
-                    b_passed, _b_log, b_code = SandboxVerificationService.run_bandit_local(dedented_patch)
-                    if b_code != -2:  # -2 means bandit CLI not installed
-                        bandit_passed = b_passed
-                except Exception as ver_exc:
-                    logger.warning("patcher.local_bandit_skipped", error=str(ver_exc))
-
-        executed_results = [r for r in (syntax_passed, bandit_passed, semgrep_passed, compilation_passed) if r is not None]
-        if is_fallback:
-            validation_status = "NOT_RUN"
-        elif any(r is False for r in executed_results):
-            validation_status = "FAILED"
-        elif executed_results and all(r is True for r in executed_results):
-            validation_status = "VERIFIED"
-        else:
-            validation_status = "NOT_RUN"
-
-        # Override AI's self-reported validation with actual backend execution truth
-        response.validation = PatchValidation(
-            semgrep_passed=semgrep_passed,
-            bandit_passed=bandit_passed,
-            syntax_passed=syntax_passed,
-            compilation_passed=compilation_passed,
-            status=validation_status,
-        )
 
         normalized_diff = _normalize_unified_diff(response.diff, vulnerability.file_path)
-        response.diff = normalized_diff or response.diff
+        _validate_real_diff_payload(normalized_diff, vulnerability.file_path)
+        response.diff = normalized_diff
 
-        # 4. Save Patch
+        # 3. Save Patch with truthful initial validation state (NOT_RUN)
+        response.validation = PatchValidation(
+            semgrep_passed=None,
+            bandit_passed=None,
+            syntax_passed=None,
+            compilation_passed=None,
+            status="NOT_RUN",
+        )
+        enriched_meta = {
+            **(metadata or {}),
+            "provider": (metadata or {}).get("provider") or agent.provider,
+            "model_id": (metadata or {}).get("model_id") or agent.model_id,
+            "generation_status": "GENERATED",
+            "generated_at": timezone.now().isoformat(),
+        }
         ai_response_dict = response.model_dump()
-        from ai.security.report_generator import generate_fallback_fix
-        ai_response_dict["fallback_fix"] = generate_fallback_fix(vulnerability)
-        ai_response_dict["metadata"] = metadata
+        ai_response_dict.pop("fallback_fix", None)
+        ai_response_dict["metadata"] = enriched_meta
 
-        patch_status = 'REJECTED' if validation_status == 'FAILED' else 'GENERATED'
         patch = Patch.objects.create(
             vulnerability=vulnerability,
             suggested_by_agent='PatchAgent',
             diff_content=response.diff,
             explanation=response.reasoning,
             ai_response_json=ai_response_dict,
-            status=patch_status,
+            status='GENERATED',
         )
+
+        # 4. Run real isolated-worktree validation against actual repository/source context
+        from core.services.verifier import SandboxVerificationService
+
+        SandboxVerificationService.run_verification(patch)
+        patch.refresh_from_db()
         return patch
 
     @staticmethod
     def create_github_pull_request(patch: Patch, user: User) -> str:
-        """Transforms a verified/generated patch into an opened GitHub Pull Request."""
+        """Transforms a strictly verified patch into an opened GitHub Pull Request."""
         from rest_framework.exceptions import ValidationError
 
-        if patch.status not in ('VERIFIED', 'GENERATED'):
-            raise ValidationError("Cannot open PR for unverified/rejected patch.")
+        val_status = ((patch.ai_response_json or {}).get("validation") or {}).get("status")
+        if patch.status != 'VERIFIED' or val_status != 'VERIFIED' or not (patch.diff_content or '').strip():
+            raise ValidationError("Cannot open PR for unverified, empty, or rejected patch. Validate the patch first.")
 
         from github import Github
         from github.GithubException import GithubException
@@ -213,13 +283,13 @@ class GitPatchService:
             pr = repo.create_pull(
                 title=patch.ai_response_json.get("pr_title", f"Security Fix: {patch.vulnerability.title}") if patch.ai_response_json else f"Security Fix: {patch.vulnerability.title}",
                 body=patch.ai_response_json.get("pr_description", patch.explanation) if patch.ai_response_json else patch.explanation,
-                head="securecode-ai-fix",
+                head=patch.branch_name or "securecode-ai-fix",
                 base=patch.vulnerability.scan.repository.default_branch
             )
             pr_url = pr.html_url
         except GithubException as e:
             err_msg = e.data.get("message", str(e)) if isinstance(getattr(e, "data", None), dict) else str(e)
-            raise ValidationError(f"GitHub PR creation failed ({e.status}): {err_msg}") from e
+            raise ValidationError(f"GitHub PR creation failed ({e.status}): {redact_secrets(err_msg)}") from e
 
         patch.status = 'PR_OPENED'
         patch.pull_request_url = pr_url
