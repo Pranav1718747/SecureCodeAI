@@ -72,11 +72,26 @@ export interface Vulnerability {
   created_at: string;
 }
 
+export interface ValidationCheckResult {
+  name: string;
+  command: string;
+  status: 'PASSED' | 'FAILED' | 'NOT_RUN';
+  passed: boolean | null;
+  exit_code: number | null;
+  duration_ms?: number;
+  output?: string;
+}
+
 export interface PatchValidation {
-  semgrep_passed: boolean;
-  bandit_passed: boolean;
-  syntax_passed: boolean;
-  compilation_passed: boolean;
+  patch_apply_passed?: boolean | null;
+  semgrep_passed: boolean | null;
+  bandit_passed: boolean | null;
+  syntax_passed: boolean | null;
+  compilation_passed: boolean | null;
+  tests_passed?: boolean | null;
+  status?: 'VERIFIED' | 'FAILED' | 'NOT_RUN' | 'RUNNING' | 'UNKNOWN';
+  total_duration_ms?: number;
+  checks?: ValidationCheckResult[];
 }
 
 export interface FallbackFix {
@@ -100,11 +115,19 @@ export interface AIPatchResponse {
   pr_title: string;
   pr_description: string;
   fallback_fix?: FallbackFix;
+  metadata?: {
+    status?: string;
+    source?: string;
+    provider?: string;
+    model_id?: string;
+    retry_count?: number;
+  };
 }
 
 export interface Patch {
   id: string;
   vulnerability: string; // ID
+  suggested_by_agent?: string;
   diff_content: string;
   explanation: string;
   status: 'GENERATED' | 'VERIFYING' | 'VERIFIED' | 'PR_PREVIEW' | 'PR_OPENED' | 'ACCEPTED' | 'REJECTED';

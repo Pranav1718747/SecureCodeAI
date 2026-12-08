@@ -555,14 +555,687 @@ class ScanAIWorkflowAndResilienceTestCase(TestCase):
         from unittest.mock import patch
         from ai.security.agent import SecurityAgent
 
-        with patch.dict("os.environ", {"GROQ_MODEL": "openai/gpt-oss-20b", "LLM_MODEL_ID": "ignored-model"}):
+        with patch.dict("os.environ", {"LLM_PROVIDER": "groq", "GROQ_MODEL": "openai/gpt-oss-20b", "LLM_MODEL_ID": "ignored-model"}):
             agent = SecurityAgent()
             self.assertEqual(agent.model_id, "openai/gpt-oss-20b")
 
-        with patch.dict("os.environ", {"GROQ_MODEL": "", "LLM_MODEL_ID": "qwen/qwen3.8-27b"}):
+        with patch.dict("os.environ", {"LLM_PROVIDER": "groq", "GROQ_MODEL": "", "LLM_MODEL_ID": "qwen/qwen3.8-27b"}):
             agent = SecurityAgent()
             self.assertEqual(agent.model_id, "qwen/qwen3.8-27b")
 
-        with patch.dict("os.environ", {"GROQ_MODEL": "", "LLM_MODEL_ID": ""}):
+        with patch.dict("os.environ", {"LLM_PROVIDER": "groq", "GROQ_MODEL": "", "LLM_MODEL_ID": ""}):
             agent = SecurityAgent()
             self.assertEqual(agent.model_id, "qwen/qwen3.8-27b")
+
+
+class GitRemediationAndPatchPreviewTestCase(TestCase):
+    def setUp(self):
+        from accounts.models import Organization
+        self.org = Organization.objects.create(name="Git Test Org")
+        self.user = User.objects.create_user(
+            email="git_tester@example.com",
+            password="testpassword123",
+            organization=self.org,
+        )
+        from rest_framework.test import APIClient
+        self.client = APIClient()
+        self.client.force_authenticate(user=self.user)
+        self.repo = Repository.objects.create(
+            organization=self.org,
+            name="demo-repo",
+            full_name="octocat/demo-repo",
+            clone_url="https://github.com/octocat/demo-repo.git",
+        )
+        self.scan = Scan.objects.create(
+            repository=self.repo,
+            status="COMPLETED",
+            progress_pct=100.0,
+        )
+        self.vuln = Vulnerability.objects.create(
+            scan=self.scan,
+            title="SQL Injection",
+            severity="HIGH",
+            file_path="app.py",
+            line_start=1,
+            line_end=1,
+            description="Unsanitized query",
+            cwe_id="CWE-89",
+        )
+        self.patch_obj = Patch.objects.create(
+            vulnerability=self.vuln,
+            suggested_by_agent="PatchAgent",
+            diff_content="--- a/app.py\n+++ b/app.py\n@@ -1,1 +1,1 @@\n-x = 1\n+x = 2\n",
+            explanation="Fix",
+            status="GENERATED",
+        )
+
+    def test_analyze_git_error_structured_codes(self):
+        from core.services.remediation import GitCommandResult, analyze_git_error
+
+        cases = [
+            ("clone", GitCommandResult(command="git clone", exit_code=128, stdout="", stderr="Authentication failed for 'https://github.com/org/repo.git'", duration_ms=12), "GITHUB_AUTH_FAILED", False),
+            ("clone", GitCommandResult(command="git clone", exit_code=128, stdout="", stderr="fatal: repository 'https://github.com/org/repo.git' not found", duration_ms=12), "REPOSITORY_NOT_FOUND", False),
+            ("checkout", GitCommandResult(command="git checkout", exit_code=1, stdout="", stderr="error: pathspec 'missing-branch' did not match any file(s)", duration_ms=5), "BRANCH_NOT_FOUND", False),
+            ("commit", GitCommandResult(command="git commit", exit_code=1, stdout="", stderr="fatal: bad object deadbeef", duration_ms=5), "COMMIT_NOT_FOUND", False),
+            ("apply_patch", GitCommandResult(command="git apply", exit_code=1, stdout="", stderr="error: patch failed: app.py:1", duration_ms=5), "PATCH_APPLY_FAILED", True),
+            ("apply_patch", GitCommandResult(command="git apply", exit_code=128, stdout="", stderr="error: corrupt patch at line 3", duration_ms=5), "PATCH_APPLY_FAILED", False),
+            ("git_clone", GitCommandResult(command="git clone", exit_code=124, stdout="", stderr="Git command timed out after 60s", duration_ms=60000), "GIT_CLONE_FAILED", True),
+        ]
+
+        for stage, res, expected_code, expected_retryable in cases:
+            err = analyze_git_error(stage, res)
+            self.assertEqual(err.error_code, expected_code, f"Failed for stage={stage}, stderr={res.stderr}")
+            self.assertEqual(err.retryable, expected_retryable, f"Failed for {expected_code}")
+
+    def test_run_git_cmd_redacts_secrets_and_sets_non_interactive_env(self):
+        import logging
+        from unittest.mock import patch, MagicMock
+        from core.services.remediation import GitCommandError, GitService
+
+        mock_proc = MagicMock(returncode=128, stdout="", stderr="fatal: Authentication failed for 'https://x-access-token:ghp_supersecret999@github.com/org/repo.git'")
+        with patch("core.services.remediation.subprocess.run", return_value=mock_proc) as run_mock:
+            with self.assertRaises(GitCommandError) as ctx:
+                GitService._run_git_cmd(
+                    "/tmp",
+                    ["clone", "https://x-access-token:ghp_supersecret999@github.com/org/repo.git", "/tmp/dest"],
+                    "clone",
+                    logging.getLogger("test"),
+                )
+            self.assertNotIn("ghp_supersecret999", ctx.exception.result.stderr)
+            self.assertNotIn("ghp_supersecret999", ctx.exception.result.command)
+            call_kwargs = run_mock.call_args.kwargs
+            self.assertEqual(call_kwargs["env"].get("GIT_TERMINAL_PROMPT"), "0")
+            self.assertEqual(call_kwargs["timeout"], 60)
+
+    def test_create_pr_preview_returns_structured_git_error(self):
+        from unittest.mock import patch
+        from core.services.remediation import GitCommandError, GitCommandResult
+
+        git_err = GitCommandError(
+            stage="apply_patch",
+            result=GitCommandResult(command="git apply", exit_code=1, stdout="", stderr="error: patch failed: app.py:1", duration_ms=8),
+            category="Patch Application Failed",
+            reason="The patch could not be applied cleanly.",
+            human_message="The generated AI patch does not apply cleanly to the target file.",
+            possible_fixes=["Regenerate the patch."],
+            error_code="PATCH_APPLY_FAILED",
+            retryable=False,
+        )
+
+        with patch("core.services.remediation.PatchApplicationService.apply_patch", side_effect=git_err):
+            resp = self.client.post(f"/api/v1/patches/{self.patch_obj.id}/create_pr_preview/", {}, format="json")
+
+        self.assertEqual(resp.status_code, 422)
+        self.assertFalse(resp.data["success"])
+        self.assertEqual(resp.data["error_code"], "PATCH_APPLY_FAILED")
+        self.assertEqual(resp.data["operation"], "apply_patch")
+        self.assertFalse(resp.data["retryable"])
+        self.assertIn("details", resp.data)
+        self.assertEqual(resp.data["details"]["exit_code"], 1)
+
+    def test_disposable_local_git_branch_apply_and_commit(self):
+        import logging
+        import os
+        import subprocess
+        import tempfile
+        from core.services.remediation import BranchService, CommitService, PatchApplicationService
+
+        logger = logging.getLogger("test")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            subprocess.run(["git", "init", tmpdir], check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=tmpdir, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.name", "Test User"], cwd=tmpdir, check=True, capture_output=True)
+            target_file = os.path.join(tmpdir, "app.py")
+            with open(target_file, "w") as f:
+                f.write("x = 1\n")
+            subprocess.run(["git", "add", "app.py"], cwd=tmpdir, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "initial"], cwd=tmpdir, check=True, capture_output=True)
+
+            BranchService.create_branch(tmpdir, "ai-fix-test", logger)
+            GitService._run_git_cmd(tmpdir, ["apply", "--whitespace=nowarn", "-"], "apply_patch", logger) if False else None
+            # Apply unified diff directly using git apply in disposable repo
+            proc = subprocess.run(
+                ["git", "apply", "--whitespace=nowarn", "-"],
+                cwd=tmpdir,
+                input=self.patch_obj.diff_content,
+                text=True,
+                capture_output=True,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            commit_sha = CommitService.create_commit(tmpdir, self.vuln, logger)
+            self.assertTrue(len(commit_sha) >= 7)
+            with open(target_file, "r") as f:
+                self.assertEqual(f.read(), "x = 2\n")
+
+
+class OpenRouterMigrationTestCase(TestCase):
+    def test_openrouter_is_primary_even_when_groq_key_present(self):
+        from unittest.mock import patch
+        from ai.security.agent import SecurityAgent
+
+        with patch.dict(
+            "os.environ",
+            {
+                "LLM_PROVIDER": "",
+                "OPENROUTER_API_KEY": "sk-or-v1-test123",
+                "GROQ_API_KEY": "gsk_test123",
+                "OPENROUTER_MODEL": "openai/gpt-4o-mini",
+            },
+        ):
+            agent = SecurityAgent()
+            self.assertEqual(agent.provider, "openrouter")
+            self.assertEqual(agent.model_id, "openai/gpt-4o-mini")
+
+    def test_openrouter_model_env_resolution_order(self):
+        from unittest.mock import patch
+        from ai.security.agent import SecurityAgent
+
+        with patch.dict(
+            "os.environ",
+            {
+                "LLM_PROVIDER": "openrouter",
+                "OPENROUTER_MODEL": "anthropic/claude-3.5-sonnet",
+                "OPENROUTER_MODEL_ID": "ignored",
+                "LLM_MODEL_ID": "ignored",
+            },
+        ):
+            self.assertEqual(SecurityAgent().model_id, "anthropic/claude-3.5-sonnet")
+
+        with patch.dict(
+            "os.environ",
+            {"LLM_PROVIDER": "openrouter", "OPENROUTER_MODEL": "", "OPENROUTER_MODEL_ID": "", "LLM_MODEL_ID": ""},
+        ):
+            self.assertEqual(SecurityAgent().model_id, "openai/gpt-4o-mini")
+
+    def test_openrouter_patch_agent_uses_openrouter_source(self):
+        from unittest.mock import MagicMock, patch
+        from ai.patches.agent import PatchAgent
+
+        mock_client = MagicMock()
+        mock_choice = MagicMock()
+        mock_choice.message.content = (
+            '{"summary": "Fix SQLi", "explanation": "Use parameterized query", '
+            '"reasoning": "Parameterization prevents SQL injection", '
+            '"patch": "x = 2", "diff": "--- a/app.py\\n+++ b/app.py\\n@@ -1,1 +1,1 @@\\n-x=1\\n+x=2\\n", '
+            '"files_modified": ["app.py"], "confidence": 95, "breaking_change": false, '
+            '"validation": {"status": "NOT_RUN"}, "commit_message": "Fix SQLi", '
+            '"pr_title": "Fix SQLi", "pr_description": "Parameterized query"}'
+        )
+        mock_resp = MagicMock(choices=[mock_choice], usage=MagicMock(prompt_tokens=10, completion_tokens=20))
+        mock_client.chat.completions.create.return_value = mock_resp
+
+        with patch.dict("os.environ", {"LLM_PROVIDER": "openrouter", "OPENROUTER_API_KEY": "sk-or-v1-test123"}):
+            agent = PatchAgent()
+            agent._openrouter_client = mock_client
+            resp, meta = agent.generate_patch(
+                "SQLi",
+                "Unsanitized input",
+                "HIGH",
+                "CWE-89",
+                "app.py",
+                "app.py",
+                1,
+                "x = 1",
+            )
+            self.assertEqual(agent.provider, "openrouter")
+            self.assertEqual(meta["source"], "openrouter")
+            self.assertTrue(len(resp.summary) > 0)
+
+    def test_openrouter_insufficient_credits_402_not_retried_and_no_groq_fallback(self):
+        from unittest.mock import MagicMock, patch
+        from ai.agents.base import AgentInvocationError
+        from ai.security.agent import SecurityAgent
+        from ai.patches.agent import PatchResponse
+
+        class PaymentRequiredError(Exception):
+            status_code = 402
+
+        mock_client = MagicMock()
+        mock_client.chat.completions.create.side_effect = PaymentRequiredError("402 Insufficient credits")
+
+        with patch.dict("os.environ", {"LLM_PROVIDER": "openrouter", "OPENROUTER_API_KEY": "sk-or-v1-test123", "GROQ_API_KEY": "gsk_should_not_be_used"}):
+            agent = SecurityAgent()
+            agent._openrouter_client = mock_client
+            with self.assertRaises(AgentInvocationError) as ctx:
+                agent.invoke("Analyze code", PatchResponse)
+            self.assertEqual(ctx.exception.error_code, "INSUFFICIENT_QUOTA")
+            self.assertEqual(mock_client.chat.completions.create.call_count, 1)
+            self.assertIsNone(agent._groq_client)
+
+    def test_openrouter_all_error_paths_and_malformed_outputs(self):
+        from unittest.mock import MagicMock, patch
+        from ai.agents.base import AgentInvocationError
+        from ai.security.agent import SecurityAgent
+        from ai.security.schemas import SecurityAnalysisResult
+        from core.services.patcher import _normalize_unified_diff
+
+        class _StatusError(Exception):
+            def __init__(self, msg, status_code):
+                super().__init__(msg)
+                self.status_code = status_code
+
+        # 1. Missing OpenRouter API key raises MISSING_API_KEY without Groq fallback
+        with patch.dict(
+            "os.environ",
+            {"LLM_PROVIDER": "openrouter", "OPENROUTER_API_KEY": "", "GROQ_API_KEY": "gsk_unused"},
+        ):
+            agent = SecurityAgent()
+            with self.assertRaises(AgentInvocationError) as ctx:
+                agent.invoke("Analyze code", SecurityAnalysisResult)
+            self.assertEqual(ctx.exception.error_code, "MISSING_API_KEY")
+            self.assertIsNone(agent._groq_client)
+
+        # 2. Non-retryable HTTP errors fail on attempt 1 without retries
+        non_retryable_cases = [
+            (401, "INVALID_API_KEY", "Invalid OpenRouter API key"),
+            (402, "INSUFFICIENT_QUOTA", "Insufficient credits"),
+            (403, "ACCESS_DENIED", "Forbidden model access"),
+            (404, "MODEL_NOT_FOUND", "No endpoints found"),
+        ]
+        for code, expected_err_code, err_msg in non_retryable_cases:
+            mock_client = MagicMock()
+            mock_client.chat.completions.create.side_effect = _StatusError(err_msg, code)
+            with patch.dict(
+                "os.environ",
+                {"LLM_PROVIDER": "openrouter", "OPENROUTER_API_KEY": "sk-or-v1-test", "GROQ_API_KEY": "gsk_unused"},
+            ):
+                agent = SecurityAgent()
+                agent._openrouter_client = mock_client
+                with self.assertRaises(AgentInvocationError) as ctx:
+                    agent.invoke("Analyze code", SecurityAnalysisResult, max_retries=3)
+                self.assertEqual(ctx.exception.error_code, expected_err_code)
+                self.assertEqual(mock_client.chat.completions.create.call_count, 1)
+                self.assertIsNone(agent._groq_client)
+
+        # 3. Retryable HTTP/network errors retry boundedly and raise categorized error
+        retryable_cases = [
+            (408, "TIMEOUT", "Request timeout"),
+            (429, "RATE_LIMIT", "Rate limit exceeded"),
+            (503, "PROVIDER_UNAVAILABLE", "Service unavailable"),
+        ]
+        for code, expected_err_code, err_msg in retryable_cases:
+            mock_client = MagicMock()
+            mock_client.chat.completions.create.side_effect = _StatusError(err_msg, code)
+            with patch.dict("os.environ", {"LLM_PROVIDER": "openrouter", "OPENROUTER_API_KEY": "sk-or-v1-test"}):
+                with patch("ai.agents.base.time.sleep"):
+                    agent = SecurityAgent()
+                    agent._openrouter_client = mock_client
+                    with self.assertRaises(AgentInvocationError) as ctx:
+                        agent.invoke("Analyze code", SecurityAnalysisResult, max_retries=2)
+                    self.assertEqual(ctx.exception.error_code, expected_err_code)
+                    self.assertEqual(mock_client.chat.completions.create.call_count, 2)
+
+        # 4. Malformed JSON or schema-invalid outputs raise MALFORMED_RESPONSE cleanly
+        for bad_payload in [
+            "not valid json {",
+            "{}",
+            '{"findings": [{"file_path": "a.py", "line_number": 1, "severity": "EXTREME"}]}',
+        ]:
+            mock_client = MagicMock()
+            mock_choice = MagicMock(finish_reason="stop")
+            mock_choice.message.content = bad_payload
+            mock_client.chat.completions.create.return_value = MagicMock(
+                choices=[mock_choice],
+                usage=MagicMock(prompt_tokens=10, completion_tokens=5),
+            )
+            with patch.dict("os.environ", {"LLM_PROVIDER": "openrouter", "OPENROUTER_API_KEY": "sk-or-v1-test"}):
+                agent = SecurityAgent()
+                agent._openrouter_client = mock_client
+                if bad_payload == "{}":
+                    # SecurityAnalysisResult defaults findings to []; verify malformed/invalid severity reject strictly
+                    parsed = agent.invoke("Analyze code", SecurityAnalysisResult, max_retries=2)
+                    self.assertEqual(parsed.findings, [])
+                else:
+                    with self.assertRaises(AgentInvocationError) as ctx:
+                        agent.invoke("Analyze code", SecurityAnalysisResult, max_retries=2)
+                    self.assertEqual(ctx.exception.error_code, "MALFORMED_RESPONSE")
+                    self.assertEqual(mock_client.chat.completions.create.call_count, 1)
+
+        # 5. Diff normalizer repairs miscounted hunk headers for git apply
+        raw_diff = (
+            "diff --git a/app.py b/app.py\n"
+            "--- a/app.py\n"
+            "+++ b/app.py\n"
+            "@@ -9,3 +9,4 @@\n"
+            "-query = f\"SELECT * FROM users WHERE u='{u}'\"\n"
+            "+query = \"SELECT * FROM users WHERE u=?\"\n"
+            "+params = (u,)\n"
+        )
+        normalized = _normalize_unified_diff(raw_diff, "app.py")
+        self.assertIn("@@ -9,1 +9,2 @@", normalized)
+
+
+
+class DefectRegressionTestCase(TestCase):
+    def setUp(self):
+        from accounts.models import Organization
+        from rest_framework.test import APIClient
+
+        self.org = Organization.objects.create(name="Regression Org")
+        self.user = User.objects.create_user(
+            email="regression_tester@example.com",
+            password="testpassword123",
+            organization=self.org,
+        )
+        self.client = APIClient()
+        self.client.force_authenticate(user=self.user)
+        self.repo = Repository.objects.create(
+            organization=self.org,
+            name="real-repo",
+            full_name="octocat/real-repo",
+            clone_url="https://github.com/octocat/real-repo.git",
+        )
+        self.scan = Scan.objects.create(
+            repository=self.repo,
+            status="COMPLETED",
+            progress_pct=100.0,
+        )
+        self.vuln = Vulnerability.objects.create(
+            scan=self.scan,
+            title="Command Injection",
+            severity="HIGH",
+            file_path="app.py",
+            line_start=1,
+            line_end=1,
+            description="Unsafe subprocess call",
+            cwe_id="CWE-78",
+        )
+
+    def test_github_user_repos_never_returns_fake_repos_when_token_missing(self):
+        from unittest.mock import patch
+
+        with patch("config.env.settings.github_token", ""), patch.dict("os.environ", {"GITHUB_TOKEN": ""}):
+            resp = self.client.get("/api/v1/repositories/github-user-repos/")
+        self.assertEqual(resp.status_code, 503)
+        self.assertEqual(resp.data["error_code"], "GITHUB_TOKEN_MISSING")
+
+    def test_github_user_repos_returns_401_on_invalid_token_without_fake_repos(self):
+        from unittest.mock import MagicMock, patch
+
+        mock_resp = MagicMock(status_code=401)
+        with patch("config.env.settings.github_token", "ghp_invalid_token"), \
+             patch("core.views.requests.get", return_value=mock_resp):
+            resp = self.client.get("/api/v1/repositories/github-user-repos/")
+        self.assertEqual(resp.status_code, 424)
+        self.assertEqual(resp.data["error_code"], "GITHUB_AUTH_FAILED")
+
+    def test_repository_create_rejects_invalid_url_embedded_creds_and_duplicates(self):
+        invalid_resp = self.client.post(
+            "/api/v1/repositories/",
+            {
+                "name": "bad",
+                "full_name": "bad/repo",
+                "clone_url": "not-a-valid-url",
+                "default_branch": "main",
+            },
+            format="json",
+        )
+        self.assertEqual(invalid_resp.status_code, 400)
+
+        cred_resp = self.client.post(
+            "/api/v1/repositories/",
+            {
+                "name": "cred",
+                "full_name": "cred/repo",
+                "clone_url": "https://user:secret_token@github.com/cred/repo.git",
+                "default_branch": "main",
+            },
+            format="json",
+        )
+        self.assertEqual(cred_resp.status_code, 400)
+
+        dup_resp = self.client.post(
+            "/api/v1/repositories/",
+            {
+                "name": "real-repo",
+                "full_name": "octocat/real-repo",
+                "clone_url": "https://github.com/octocat/real-repo.git",
+                "default_branch": "main",
+            },
+            format="json",
+        )
+        self.assertEqual(dup_resp.status_code, 400)
+
+    def test_git_provider_clone_uses_extraheader_without_leaking_token_in_cmd(self):
+        from unittest.mock import patch
+        from core.services.vcs import GitProvider
+
+        provider = GitProvider()
+        with patch.dict("os.environ", {"GITHUB_TOKEN": "ghp_private_secret_987"}), \
+             patch("core.services.vcs.subprocess.run") as run_mock:
+            provider.clone("https://github.com/octocat/private-repo.git", "/tmp/clone_dest", branch="main")
+            cmd_arg = run_mock.call_args.args[0]
+            env_arg = run_mock.call_args.kwargs["env"]
+            self.assertNotIn("ghp_private_secret_987", " ".join(cmd_arg))
+            self.assertEqual(env_arg.get("GIT_TERMINAL_PROMPT"), "0")
+            self.assertEqual(env_arg.get("GIT_CONFIG_KEY_0"), "http.https://github.com/.extraheader")
+            self.assertTrue(env_arg.get("GIT_CONFIG_VALUE_0", "").startswith("AUTHORIZATION: basic "))
+
+    def test_patcher_never_fabricates_validation_success_on_fallback_or_syntax_error(self):
+        from unittest.mock import patch
+        from ai.patches.agent import PatchResponse, PatchValidation
+        from core.services.patcher import GitPatchService
+
+        bad_resp = PatchResponse(
+            summary="Broken patch",
+            reasoning="Syntax error test",
+            patch="def broken(:",
+            diff="--- a/app.py\n+++ b/app.py\n@@ -1 +1 @@\n-x=1\n+def broken(:",
+            confidence=80,
+            breaking_change=False,
+            files_modified=["app.py"],
+            validation=PatchValidation(semgrep_passed=True, bandit_passed=True, syntax_passed=True, compilation_passed=True),
+            commit_message="Fix",
+            pr_title="Fix",
+            pr_description="Fix",
+        )
+        with patch("ai.patches.agent.PatchAgent.generate_patch", return_value=(bad_resp, {"status": "success", "source": "openrouter"})):
+            patch_obj = GitPatchService.generate_patch(self.vuln)
+        self.assertEqual(patch_obj.status, "REJECTED")
+        self.assertEqual(patch_obj.ai_response_json["validation"]["syntax_passed"], False)
+        self.assertIsNone(patch_obj.ai_response_json["validation"]["semgrep_passed"])
+        self.assertEqual(patch_obj.ai_response_json["validation"]["status"], "FAILED")
+
+    def test_git_provider_clone_retries_full_clone_on_dumb_http_transport(self):
+        import subprocess
+        from unittest.mock import patch
+        from core.services.vcs import GitProvider
+
+        provider = GitProvider()
+        err = subprocess.CalledProcessError(
+            128,
+            ["git", "clone"],
+            stderr=b"fatal: dumb http transport does not support shallow capabilities\n",
+        )
+        with patch("core.services.vcs.subprocess.run", side_effect=[err, None]) as run_mock:
+            provider.clone("http://127.0.0.1:9418/local-qa/vuln-test-repo.git", "/tmp/dumb_clone", branch="main")
+            self.assertEqual(run_mock.call_count, 2)
+            self.assertIn("--depth", run_mock.call_args_list[0].args[0])
+            self.assertNotIn("--depth", run_mock.call_args_list[1].args[0])
+
+    def test_scan_retrieve_polling_not_throttled_by_scan_create_scope(self):
+        for _ in range(8):
+            resp = self.client.get(f"/api/v1/reviews/scans/{self.scan.id}/")
+            self.assertEqual(resp.status_code, 200)
+
+    def test_create_github_pr_raises_when_token_missing_instead_of_fake_url(self):
+        from unittest.mock import patch
+        from rest_framework.exceptions import ValidationError
+        from core.services.patcher import GitPatchService
+
+        patch_obj = Patch.objects.create(
+            vulnerability=self.vuln,
+            suggested_by_agent="PatchAgent",
+            diff_content="--- a/app.py\n+++ b/app.py\n@@ -1 +1 @@\n-x=1\n+x=2",
+            explanation="Fix",
+            status="GENERATED",
+        )
+        with patch("config.env.settings.github_token", ""), patch.dict("os.environ", {"GITHUB_TOKEN": ""}):
+            with self.assertRaises(ValidationError):
+                GitPatchService.create_github_pull_request(patch_obj, self.user)
+
+    def test_patch_generate_endpoint_returns_402_on_openrouter_quota_exhausted(self):
+        from unittest.mock import patch
+
+        fallback_meta = {
+            "status": "fallback",
+            "source": "deterministic",
+            "provider": "openrouter",
+            "error_code": "INSUFFICIENT_QUOTA",
+            "retryable": False,
+            "reason": "OPENROUTER unavailable (INSUFFICIENT_QUOTA): OpenRouter account quota exhausted.",
+            "retry_count": 0,
+        }
+        with patch("ai.patches.agent.PatchAgent.generate_patch", return_value=(None, fallback_meta)):
+            resp = self.client.post("/api/v1/patches/generate/", {"vulnerability_id": str(self.vuln.id)}, format="json")
+
+        self.assertEqual(resp.status_code, 402)
+        self.assertFalse(resp.data["success"])
+        self.assertEqual(resp.data["error_code"], "INSUFFICIENT_QUOTA")
+        self.assertFalse(resp.data["retryable"])
+        self.assertEqual(Patch.objects.filter(vulnerability=self.vuln).count(), 0)
+
+    def test_patch_agent_and_patcher_reject_empty_invalid_and_unapplicable_diffs(self):
+        from unittest.mock import MagicMock, patch
+        from ai.agents.base import AgentInvocationError
+        from ai.patches.agent import PatchAgent, PatchResponse, PatchValidation
+        from core.services.patcher import GitPatchService, PatchGenerationError
+        from core.services.verifier import SandboxVerificationService
+
+        # 1. PatchAgent never fabricates a fallback patch on LLM failure
+        mock_client = MagicMock()
+        mock_client.chat.completions.create.side_effect = Exception("rate limit 429")
+        with patch.dict("os.environ", {"LLM_PROVIDER": "openrouter", "OPENROUTER_API_KEY": "sk-or-v1-test"}):
+            agent = PatchAgent()
+            agent._openrouter_client = mock_client
+            with patch("ai.agents.base.time.sleep"):
+                with self.assertRaises(AgentInvocationError):
+                    agent.generate_patch("SQLi", "desc", "HIGH", "CWE-89", "A03", "app.py", 1, "x = 1")
+
+        # 2. Reject empty, prose-only, no-op, and wrong-file diffs cleanly
+        bad_diffs = [
+            "",
+            "Here is how to fix the SQL injection vulnerability: use parameterized queries.",
+            "--- a/other.py\n+++ b/other.py\n@@ -1,1 +1,1 @@\n-x=1\n+x=2\n",
+            "--- a/app.py\n+++ b/app.py\n@@ -1,1 +1,1 @@\n-x=1\n+x=1\n",
+        ]
+        for bad_diff in bad_diffs:
+            resp = PatchResponse(
+                summary="Test",
+                reasoning="Test",
+                patch="x = 2",
+                diff=bad_diff,
+                confidence=90,
+                breaking_change=False,
+                files_modified=["app.py"],
+                validation=PatchValidation(),
+                commit_message="fix",
+                pr_title="fix",
+                pr_description="fix",
+            )
+            with patch("ai.patches.agent.PatchAgent.generate_patch", return_value=(resp, {"status": "success", "source": "openrouter"})):
+                with self.assertRaises(PatchGenerationError) as ctx:
+                    GitPatchService.generate_patch(self.vuln)
+                self.assertEqual(ctx.exception.error_code, "INVALID_PATCH_OUTPUT")
+
+        # 3. Real non-applicable unified diff marks validation FAILED & REJECTED
+        unapplicable_resp = PatchResponse(
+            summary="Wrong context",
+            reasoning="Won't apply",
+            patch="x = 2",
+            diff="--- a/app.py\n+++ b/app.py\n@@ -1,1 +1,1 @@\n-totally_missing_line = 999\n+x = 2\n",
+            confidence=90,
+            breaking_change=False,
+            files_modified=["app.py"],
+            validation=PatchValidation(),
+            commit_message="fix",
+            pr_title="fix",
+            pr_description="fix",
+        )
+        self.vuln.code_context = "x = 1\n"
+        self.vuln.save(update_fields=["code_context"])
+        with patch("ai.patches.agent.PatchAgent.generate_patch", return_value=(unapplicable_resp, {"status": "success", "source": "openrouter"})):
+            bad_patch = GitPatchService.generate_patch(self.vuln)
+        self.assertEqual(bad_patch.status, "REJECTED")
+        self.assertEqual(bad_patch.ai_response_json["validation"]["status"], "FAILED")
+        self.assertFalse(bad_patch.ai_response_json["validation"]["patch_apply_passed"])
+
+        # 4. Real applicable unified diff runs isolated git worktree validation and records VERIFIED + NOT_RUN checks cleanly
+        good_resp = PatchResponse(
+            summary="Clean fix",
+            reasoning="Safe assignment",
+            patch="x = 2",
+            diff="--- a/app.py\n+++ b/app.py\n@@ -1,1 +1,1 @@\n-x = 1\n+x = 2\n",
+            confidence=95,
+            breaking_change=False,
+            files_modified=["app.py"],
+            validation=PatchValidation(),
+            commit_message="fix",
+            pr_title="fix",
+            pr_description="fix",
+        )
+        with patch("ai.patches.agent.PatchAgent.generate_patch", return_value=(good_resp, {"status": "success", "source": "openrouter"})):
+            good_patch = GitPatchService.generate_patch(self.vuln)
+        self.assertEqual(good_patch.status, "VERIFIED")
+        v = good_patch.ai_response_json["validation"]
+        self.assertEqual(v["status"], "VERIFIED")
+        self.assertTrue(v["patch_apply_passed"])
+        self.assertTrue(v["syntax_passed"])
+        self.assertIsNone(v["tests_passed"])
+
+        # 5. Empty patch fails verification cleanly
+        empty_patch = Patch.objects.create(
+            vulnerability=self.vuln,
+            suggested_by_agent="PatchAgent",
+            diff_content="",
+            explanation="Empty",
+            status="GENERATED",
+        )
+        self.assertFalse(SandboxVerificationService.run_verification(empty_patch))
+        empty_patch.refresh_from_db()
+        self.assertEqual(empty_patch.status, "REJECTED")
+
+    def test_pr_pipeline_blocks_unverified_patches_and_reports_github_auth_failures(self):
+        import logging
+        from unittest.mock import MagicMock, patch
+        from core.services.remediation import GitCommandError, GitHubApiService, PatchApplicationService
+
+        unverified_patch = Patch.objects.create(
+            vulnerability=self.vuln,
+            suggested_by_agent="PatchAgent",
+            diff_content="--- a/app.py\n+++ b/app.py\n@@ -1,1 +1,1 @@\n-x = 1\n+x = 2\n",
+            explanation="Unverified",
+            status="GENERATED",
+            ai_response_json={"validation": {"status": "NOT_RUN"}},
+        )
+        with self.assertRaises(GitCommandError) as ctx:
+            PatchApplicationService.apply_patch(unverified_patch, logging.getLogger("test"))
+        self.assertEqual(ctx.exception.error_code, "PATCH_NOT_VERIFIED")
+
+        verified_patch = Patch.objects.create(
+            vulnerability=self.vuln,
+            suggested_by_agent="PatchAgent",
+            diff_content="--- a/app.py\n+++ b/app.py\n@@ -1,1 +1,1 @@\n-x = 1\n+x = 2\n",
+            explanation="Verified",
+            status="VERIFIED",
+            branch_name="securecode/fix-test",
+            ai_response_json={"validation": {"status": "VERIFIED"}},
+        )
+        self.repo.clone_url = "https://github.com/org/repo.git"
+        self.repo.save(update_fields=["clone_url"])
+
+        # 401 Invalid credentials -> GITHUB_AUTH_FAILED without fake PR URL
+        with patch("config.env.settings.github_token", "ghp_badtoken"):
+            with patch("core.services.remediation.requests.get", return_value=MagicMock(status_code=401)):
+                with self.assertRaises(GitCommandError) as ctx401:
+                    GitHubApiService.create_pull_request(verified_patch, logging.getLogger("test"))
+                self.assertEqual(ctx401.exception.error_code, "GITHUB_AUTH_FAILED")
+
+        # 403 Permission failure -> GITHUB_PERMISSION_DENIED
+        with patch("config.env.settings.github_token", "ghp_limitedtoken"):
+            with patch("core.services.remediation.requests.get", return_value=MagicMock(status_code=403)):
+                with self.assertRaises(GitCommandError) as ctx403:
+                    GitHubApiService.create_pull_request(verified_patch, logging.getLogger("test"))
+                self.assertEqual(ctx403.exception.error_code, "GITHUB_PERMISSION_DENIED")
+

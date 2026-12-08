@@ -7,7 +7,10 @@ interface AIPatchTabProps {
   patch: Patch | null;
   isGenerating: boolean;
   onGenerate: () => void;
+  onRegenerate?: () => void;
   error: any | null;
+  prError?: any | null;
+  onClearPrError?: () => void;
   onCreatePR?: () => void;
   isCreatingPR?: boolean;
 }
@@ -71,7 +74,10 @@ const AIPatchTabContent = ({
   patch,
   isGenerating,
   onGenerate,
+  onRegenerate,
   error,
+  prError,
+  onClearPrError,
   onCreatePR,
   isCreatingPR,
 }: AIPatchTabProps) => {
@@ -143,26 +149,45 @@ const AIPatchTabContent = ({
     );
   }
 
-  // 2. Error State
-  if (error && !isGenerating && !patch) {
+  // 2. Patch Generation Error State
+  if (error && !isGenerating) {
+    const errorObj = typeof error === 'object' && error !== null ? error : null;
+    const errorCode = errorObj?.error_code;
+    const errorRetryable = errorObj?.retryable !== false;
+    const errorTitle =
+      errorCode === 'INSUFFICIENT_QUOTA'
+        ? 'AI Provider Quota Exhausted'
+        : errorCode === 'INVALID_API_KEY'
+        ? 'Invalid AI Provider API Key'
+        : errorCode === 'ACCESS_DENIED'
+        ? 'AI Provider Access Denied'
+        : errorCode === 'MODEL_NOT_FOUND'
+        ? 'Configured AI Model Unavailable'
+        : errorCode === 'INVALID_PATCH_OUTPUT'
+        ? 'Invalid AI Patch Output'
+        : errorCode
+        ? 'AI Patch Generation Failed'
+        : 'Patch Generation Error';
     const errorString =
       typeof error === 'string'
         ? error
-        : error?.human_message || error?.reason || error?.message || 'An error occurred during patch generation';
+        : errorObj?.human_message || errorObj?.message || errorObj?.reason || errorObj?.error || 'An error occurred during patch generation';
     return (
       <div className="flex flex-col items-center justify-center h-full bg-[#070B16] p-8 font-sans">
         <div className="max-w-md w-full bg-[#F05B68]/10 border border-[#F05B68]/20 rounded-2xl p-8 text-center shadow-[0_8px_32px_rgba(0,0,0,0.36)]">
           <AlertTriangle className="h-12 w-12 text-[#F05B68] mx-auto mb-4" />
-          <h2 className="text-base font-bold text-[#F05B68] mb-2">Network Error</h2>
+          <h2 className="text-base font-bold text-[#F05B68] mb-2">{errorTitle}</h2>
           <p className="text-xs text-[#F05B68]/80 mb-6 leading-relaxed">{errorString}</p>
-          <div className="flex gap-4 justify-center">
-            <button
-              onClick={onGenerate}
-              className="px-5 py-2.5 bg-[#F05B68]/20 hover:bg-[#F05B68]/30 text-[#F05B68] rounded-xl font-mono text-xs font-bold transition-colors border border-[#F05B68]/30"
-            >
-              Retry
-            </button>
-          </div>
+          {errorRetryable && (
+            <div className="flex gap-4 justify-center">
+              <button
+                onClick={onRegenerate || onGenerate}
+                className="px-5 py-2.5 bg-[#F05B68]/20 hover:bg-[#F05B68]/30 text-[#F05B68] rounded-xl font-mono text-xs font-bold transition-colors border border-[#F05B68]/30"
+              >
+                Retry Generation
+              </button>
+            </div>
+          )}
         </div>
       </div>
     );
@@ -225,60 +250,54 @@ const AIPatchTabContent = ({
   }
 
   // 4. PR Creation State
-  const isStringError = typeof error === 'string';
-  const isObjectError = error !== null && typeof error === 'object';
+  const activePrError = prError ?? null;
+  const isStringError = typeof activePrError === 'string';
+  const isObjectError = activePrError !== null && typeof activePrError === 'object';
   const errorStringVal = isStringError
-    ? error
+    ? activePrError
     : isObjectError
-    ? error?.human_message || error?.reason || error?.message || ''
+    ? activePrError?.human_message || activePrError?.reason || activePrError?.message || ''
     : '';
-  const hasPrError =
-    error !== null &&
-    ((isStringError &&
-      (errorStringVal.includes('create Pull Request') ||
-        errorStringVal.includes('push branch') ||
-        errorStringVal.includes('Failed to'))) ||
-      isObjectError);
 
-  if (isCreatingPR || (patch && hasPrError)) {
+  if (isCreatingPR || (patch && activePrError)) {
     const prStages = [
       'Repository cloned',
-      'Patch generated',
       'Patch validated',
       'Git branch created',
-      'Commit created',
-      'Pull Request prepared',
+      'Patch applied via git apply',
+      'Commit created & pushed',
+      'Pull Request opened',
     ];
 
-    const errorTitle = isObjectError ? error?.category || 'PR Creation Failed' : 'PR Creation Failed';
+    const errorTitle = isObjectError ? activePrError?.category || 'PR Creation Failed' : 'PR Creation Failed';
     const errorMsg = isObjectError
-      ? error?.human_message || error?.reason || error?.message
+      ? activePrError?.human_message || activePrError?.reason || activePrError?.message
       : errorStringVal;
 
     return (
       <div className="flex flex-col items-center justify-center h-full bg-[#070B16] p-8 overflow-y-auto font-sans">
         <div className="max-w-xl w-full bg-[#111827] border border-white/[0.08] rounded-2xl p-8 shadow-[0_8px_32px_rgba(0,0,0,0.36)]">
           <div className="flex items-center gap-4 mb-8">
-            {error ? (
+            {activePrError ? (
               <AlertTriangle className="h-8 w-8 text-[#F05B68] shrink-0" />
             ) : (
               <Loader2 className="h-8 w-8 text-[#18E6A8] animate-spin shrink-0" />
             )}
             <div>
-              <h2 className={`text-base font-bold ${error ? 'text-[#F05B68]' : 'text-[#F8FAFC]'}`}>
-                {error ? errorTitle : 'Preparing Pull Request...'}
+              <h2 className={`text-base font-bold ${activePrError ? 'text-[#F05B68]' : 'text-[#F8FAFC]'}`}>
+                {activePrError ? errorTitle : 'Preparing Pull Request...'}
               </h2>
               <div
                 className={`text-xs ${
-                  error ? 'text-[#F05B68]' : 'text-[#94A3B8]'
+                  activePrError ? 'text-[#F05B68]' : 'text-[#94A3B8]'
                 } flex items-center gap-1 mt-1 leading-relaxed font-mono`}
               >
-                {errorMsg || 'Applying secure patch to remote repository'}
+                {errorMsg || 'Applying verified patch to repository'}
               </div>
             </div>
           </div>
 
-          {!error && (
+          {!activePrError && (
             <div className="space-y-4 mb-8 font-mono text-xs">
               {prStages.map((stage, idx) => {
                 const isPast = idx < prStage;
@@ -309,20 +328,22 @@ const AIPatchTabContent = ({
             </div>
           )}
 
-          {error && (
+          {activePrError && (
             <div className="mt-8 flex justify-end gap-3 border-t border-white/[0.08] pt-6 font-mono text-xs">
               <button
-                onClick={onGenerate}
+                onClick={onClearPrError || onGenerate}
                 className="px-4 py-2 text-xs font-semibold text-[#94A3B8] hover:text-[#F8FAFC] bg-[#151E2D] border border-white/[0.08] hover:bg-[#111827] rounded-xl transition-colors"
               >
                 Back to Patch
               </button>
-              <button
-                onClick={onCreatePR}
-                className="px-4 py-2 text-xs font-bold text-[#070B16] bg-[#18E6A8] hover:bg-[#34D399] rounded-xl transition-colors"
-              >
-                Retry Request
-              </button>
+              {(!isObjectError || activePrError?.retryable !== false) && (
+                <button
+                  onClick={onCreatePR}
+                  className="px-4 py-2 text-xs font-bold text-[#070B16] bg-[#18E6A8] hover:bg-[#34D399] rounded-xl transition-colors"
+                >
+                  Retry Request
+                </button>
+              )}
             </div>
           )}
         </div>
@@ -390,6 +411,18 @@ const AIPatchTabContent = ({
 
   const fallbackFix = patch?.ai_response_json?.fallback_fix;
 
+  const validationStatusRaw = patch?.ai_response_json?.validation?.status;
+  const validationLabel =
+    validationStatusRaw === 'VERIFIED' || patch?.status === 'VERIFIED'
+      ? 'Passed'
+      : validationStatusRaw === 'FAILED' || patch?.status === 'REJECTED'
+      ? 'Failed'
+      : validationStatusRaw === 'RUNNING' || patch?.status === 'VERIFYING'
+      ? 'Running'
+      : 'Not Run';
+  const hasRealDiff = parsedLines.length > 0 && rawDiff.trim().length > 0;
+  const canCreatePR = validationLabel === 'Passed' && hasRealDiff && !isCreatingPR;
+
   return (
     <div className="flex flex-col h-full bg-[#070B16] font-sans">
       {/* Fallback Warning Banner */}
@@ -399,21 +432,29 @@ const AIPatchTabContent = ({
           <div>
             <h4 className="text-xs font-bold text-[#FBBF24] mb-0.5">AI Service Unavailable</h4>
             <p className="text-xs text-[#94A3B8]">
-              The AI Security Engine is currently unavailable. Displaying deterministic fallback fix based on rule metadata.
+              The AI Security Engine is unavailable. Regenerate this patch once the provider is healthy.
             </p>
           </div>
         </div>
       )}
 
-      {/* Success Banner & Metadata */}
+      {/* Generation Metadata Banner */}
       <div className="bg-[#111827] border-b border-white/[0.08] p-6 flex items-start justify-between">
         <div className="flex gap-4">
-          <div className="bg-[#18E6A8]/10 p-3 rounded-2xl h-fit border border-[#18E6A8]/20">
-            <CheckCircle2 className="h-6 w-6 text-[#18E6A8]" />
+          <div className={`p-3 rounded-2xl h-fit border ${!hasRealDiff || validationLabel === 'Failed' ? 'bg-[#F05B68]/10 border-[#F05B68]/20' : 'bg-[#18E6A8]/10 border-[#18E6A8]/20'}`}>
+            {!hasRealDiff || validationLabel === 'Failed' ? (
+              <AlertTriangle className="h-6 w-6 text-[#F05B68]" />
+            ) : (
+              <CheckCircle2 className="h-6 w-6 text-[#18E6A8]" />
+            )}
           </div>
           <div>
-            <h3 className="text-[#18E6A8] font-bold text-base mb-1">
-              {isFallback ? 'Fallback Patch Available' : 'Patch generated successfully'}
+            <h3 className={`font-bold text-base mb-1 ${!hasRealDiff || validationLabel === 'Failed' ? 'text-[#F05B68]' : 'text-[#18E6A8]'}`}>
+              {!hasRealDiff
+                ? 'Empty or Invalid Patch Diff'
+                : validationLabel === 'Failed'
+                ? 'Patch Failed Validation'
+                : 'Patch generated successfully'}
             </h3>
             <div className="flex flex-wrap gap-x-6 gap-y-2 text-xs text-[#94A3B8] font-mono">
               <span className="flex items-center gap-1.5">
@@ -421,21 +462,19 @@ const AIPatchTabContent = ({
               </span>
               <span className="flex items-center gap-1.5">
                 <Wand2 className="h-3.5 w-3.5 text-[#18E6A8]" /> AI Model:{' '}
-                {isFallback
-                  ? 'Fallback Engine'
-                  : patch?.ai_response_json
-                  ? 'llama-3.3-70b-versatile'
-                  : 'Unknown'}
+                {(patch?.ai_response_json as any)?.metadata?.model_id ||
+                  patch?.suggested_by_agent ||
+                  'Not recorded'}
               </span>
               <span className="flex items-center gap-1.5">
-                <CheckCircle2 className="h-3.5 w-3.5 text-[#18E6A8]" /> Verification Status:{' '}
-                {patch?.status === 'REJECTED' ? 'Failed' : 'Passed'}
+                <CheckCircle2 className={`h-3.5 w-3.5 ${validationLabel === 'Failed' ? 'text-[#F05B68]' : validationLabel === 'Not Run' ? 'text-[#FBBF24]' : 'text-[#18E6A8]'}`} />{' '}
+                Verification Status: {validationLabel}
               </span>
             </div>
           </div>
         </div>
         <button
-          onClick={onGenerate}
+          onClick={onRegenerate || onGenerate}
           className="text-xs text-[#18E6A8] hover:text-[#34D399] font-mono font-bold px-4 py-2 rounded-xl hover:bg-[#18E6A8]/10 border border-transparent hover:border-[#18E6A8]/20 transition-all"
         >
           Regenerate Patch
@@ -573,8 +612,8 @@ const AIPatchTabContent = ({
         )}
       </div>
 
-      {/* Fallback Fix Section */}
-      {fallbackFix && (
+      {/* Fallback Fix Section — shown only when fallback patch is active */}
+      {isFallback && fallbackFix && (
         <div className="shrink-0 p-6 bg-[#070B16] border-t border-white/[0.08] font-sans">
           <div className="bg-[#111827] border border-white/[0.08] rounded-2xl overflow-hidden shadow-[0_8px_32px_rgba(0,0,0,0.36)]">
             <div className="p-4 border-b border-white/[0.08] flex items-center justify-between bg-[#151E2D]">
@@ -631,14 +670,15 @@ const AIPatchTabContent = ({
       {/* Action Footer */}
       <div className="p-4 bg-[#151E2D] border-t border-white/[0.08] flex justify-end gap-3 shrink-0 mt-auto font-mono text-xs">
         <button
-          onClick={onGenerate}
+          onClick={onRegenerate || onGenerate}
           className="px-4 py-2 font-semibold text-[#94A3B8] hover:text-[#F8FAFC] bg-[#111827] border border-white/[0.08] hover:bg-[#151E2D] rounded-xl transition-colors"
         >
-          Discard Patch
+          Regenerate Patch
         </button>
         <button
           onClick={onCreatePR}
-          disabled={patch?.status === 'REJECTED' || isCreatingPR}
+          disabled={!canCreatePR}
+          title={!canCreatePR ? 'Patch must have a valid non-empty diff and pass validation before opening a Pull Request' : 'Create Pull Request'}
           className="flex items-center gap-2 px-5 py-2 font-bold text-[#070B16] bg-[#18E6A8] hover:bg-[#34D399] disabled:opacity-50 disabled:cursor-not-allowed rounded-xl transition-all shadow-lg shadow-[#18E6A8]/20"
         >
           <GitPullRequest className="h-4 w-4 text-[#070B16]" />

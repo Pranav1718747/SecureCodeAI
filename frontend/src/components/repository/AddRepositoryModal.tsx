@@ -45,7 +45,12 @@ export const AddRepositoryModal: React.FC<AddRepositoryModalProps> = ({
       const repos = await repositoryService.getGitHubUserRepos();
       setGithubRepos(repos);
     } catch (err: any) {
-      setError(err.message || 'Failed to fetch GitHub repositories');
+      setError(
+        err.response?.data?.detail ||
+          err.response?.data?.error ||
+          err.message ||
+          'Failed to fetch GitHub repositories'
+      );
     } finally {
       setLoadingRepos(false);
     }
@@ -82,6 +87,9 @@ export const AddRepositoryModal: React.FC<AddRepositoryModalProps> = ({
         }
       }
 
+      if (!url || !/^https?:\/\/[^/\s]+\/[^/\s]+\/[^/\s]+/i.test(url.trim())) {
+        throw new Error('Please enter a valid repository URL (e.g. https://github.com/owner/repo).');
+      }
       if (!repoName) {
         throw new Error('Please enter a repository name or valid GitHub URL.');
       }

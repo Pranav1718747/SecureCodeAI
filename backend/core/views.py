@@ -1,6 +1,7 @@
 """REST API Views and ViewSets for SecureCode AI Core Engine."""
 
 import logging
+import os
 import requests
 from rest_framework import viewsets, status
 from rest_framework.decorators import action
@@ -43,7 +44,7 @@ from core.serializers import (
     ModelEvaluationSerializer,
 )
 from core.services.orchestrator import ScanOrchestrationService, trigger_scan
-from core.services.patcher import GitPatchService
+from core.services.patcher import GitPatchService, PatchGenerationError
 from core.services.remediation import (
     PatchApplicationService,
     PullRequestPreviewService,
@@ -99,87 +100,73 @@ class RepositoryViewSet(viewsets.ModelViewSet):
 
     @action(detail=False, methods=['get'], url_path='github-user-repos')
     def github_user_repos(self, request):
-        token = settings.github_token
-        repos = []
-        if token:
-            try:
-                res = requests.get(
-                    "https://api.github.com/user/repos?per_page=100&sort=updated",
-                    headers={
-                        "Authorization": f"Bearer {token}",
-                        "Accept": "application/vnd.github.v3+json"
-                    },
-                    timeout=5
-                )
-                if res.status_code == 200:
-                    for item in res.json():
-                        repos.append({
-                            "id": item.get("id"),
-                            "name": item.get("name"),
-                            "full_name": item.get("full_name"),
-                            "owner": item.get("owner", {}).get("login") if isinstance(item.get("owner"), dict) else "",
-                            "clone_url": item.get("clone_url") or item.get("html_url"),
-                            "default_branch": item.get("default_branch", "main"),
-                            "is_private": item.get("private", False),
-                            "language": item.get("language") or "TypeScript",
-                        })
-            except Exception:
-                pass
+        token = (settings.github_token or os.environ.get("GITHUB_TOKEN", "")).strip()
+        if not token:
+            return Response(
+                {
+                    "detail": "GitHub integration is not configured (GITHUB_TOKEN missing). Add a repository using its GitHub URL instead.",
+                    "error_code": "GITHUB_TOKEN_MISSING",
+                },
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
 
-        if not repos:
-            repos = [
-                {
-                    "id": 101,
-                    "name": "climate-sync",
-                    "full_name": "ClimateSync/climate-sync",
-                    "owner": "ClimateSync",
-                    "clone_url": "https://github.com/ClimateSync/climate-sync",
-                    "default_branch": "main",
-                    "is_private": False,
-                    "language": "Python"
+        try:
+            res = requests.get(
+                "https://api.github.com/user/repos?per_page=100&sort=updated",
+                headers={
+                    "Authorization": f"Bearer {token}",
+                    "Accept": "application/vnd.github.v3+json",
                 },
+                timeout=8,
+            )
+        except requests.RequestException as exc:
+            logger.warning("GitHub API request failed during github_user_repos: %s", type(exc).__name__)
+            return Response(
                 {
-                    "id": 102,
-                    "name": "auth-sentinel-v2",
-                    "full_name": "SecureOrg/auth-sentinel-v2",
-                    "owner": "SecureOrg",
-                    "clone_url": "https://github.com/SecureOrg/auth-sentinel-v2",
-                    "default_branch": "main",
-                    "is_private": True,
-                    "language": "TypeScript"
+                    "detail": "Unable to reach GitHub API. Please try again or connect a repository by URL.",
+                    "error_code": "GITHUB_API_UNAVAILABLE",
                 },
+                status=status.HTTP_502_BAD_GATEWAY,
+            )
+
+        if res.status_code == 401:
+            return Response(
                 {
-                    "id": 103,
-                    "name": "payment-gateway-service",
-                    "full_name": "FinTechCore/payment-gateway-service",
-                    "owner": "FinTechCore",
-                    "clone_url": "https://github.com/FinTechCore/payment-gateway-service",
-                    "default_branch": "master",
-                    "is_private": True,
-                    "language": "Go"
+                    "detail": "GitHub authentication failed or token expired. Reconnect GITHUB_TOKEN.",
+                    "error_code": "GITHUB_AUTH_FAILED",
                 },
+                status=status.HTTP_424_FAILED_DEPENDENCY,
+            )
+        if res.status_code == 403:
+            return Response(
                 {
-                    "id": 104,
-                    "name": "cloud-mesh-kernel",
-                    "full_name": "DevSecOpsHub/cloud-mesh-kernel",
-                    "owner": "DevSecOpsHub",
-                    "clone_url": "https://github.com/DevSecOpsHub/cloud-mesh-kernel",
-                    "default_branch": "main",
-                    "is_private": False,
-                    "language": "Rust"
+                    "detail": "GitHub token lacks required repository scope or hit rate limits.",
+                    "error_code": "GITHUB_ACCESS_DENIED",
                 },
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        if res.status_code != 200:
+            return Response(
                 {
-                    "id": 105,
-                    "name": "ai-sentinel-agent",
-                    "full_name": "SecureCodeAI/ai-sentinel-agent",
-                    "owner": "SecureCodeAI",
-                    "clone_url": "https://github.com/SecureCodeAI/ai-sentinel-agent",
-                    "default_branch": "main",
-                    "is_private": False,
-                    "language": "Python"
-                }
-            ]
-        return Response(repos)
+                    "detail": f"GitHub API returned unexpected status {res.status_code}.",
+                    "error_code": "GITHUB_API_ERROR",
+                },
+                status=status.HTTP_502_BAD_GATEWAY,
+            )
+
+        repos = []
+        for item in res.json():
+            repos.append({
+                "id": item.get("id"),
+                "name": item.get("name"),
+                "full_name": item.get("full_name"),
+                "owner": item.get("owner", {}).get("login") if isinstance(item.get("owner"), dict) else "",
+                "clone_url": item.get("clone_url") or item.get("html_url"),
+                "default_branch": item.get("default_branch", "main"),
+                "is_private": item.get("private", False),
+                "language": item.get("language") or "Unknown",
+            })
+        return Response(repos, status=status.HTTP_200_OK)
 
 
 class ZipUploadView(CreateAPIView):
@@ -225,6 +212,12 @@ class ScanViewSet(viewsets.ModelViewSet):
     permission_classes = [IsAuthenticated, IsOrgMember]
     throttle_classes = [ScopedRateThrottle]
     throttle_scope = 'scan'
+
+    def get_throttles(self):
+        # Only rate-limit scan creation (POST); allow unrestricted polling (GET retrieve/list)
+        if self.action != 'create':
+            return []
+        return super().get_throttles()
     
     def get_serializer_class(self):
         if self.action == 'create':
@@ -320,18 +313,37 @@ class PatchViewSet(viewsets.ModelViewSet):
     def get_queryset(self):
         if not self.request.user.organization:
             return Patch.objects.none()
-        return Patch.objects.filter(vulnerability__scan__repository__organization=self.request.user.organization)
+        qs = Patch.objects.filter(vulnerability__scan__repository__organization=self.request.user.organization)
+        scan_id = self.request.query_params.get('scan_id')
+        if scan_id:
+            qs = qs.filter(vulnerability__scan_id=scan_id)
+        vuln_id = self.request.query_params.get('vulnerability_id')
+        if vuln_id:
+            qs = qs.filter(vulnerability_id=vuln_id)
+        return qs
 
     @action(detail=True, methods=['post'])
     def apply_pr(self, request, pk=None):
         patch = self.get_object()
-        pr_url = GitPatchService.create_github_pull_request(patch, request.user)
+        PatchApplicationService.apply_patch(patch, logger=logger)
+        preview_data = PullRequestPreviewService.generate_preview(patch, logger=logger)
         return Response({
             "patch_id": patch.id,
             "status": patch.status,
-            "pull_request_url": pr_url,
-            "opened_at": patch.updated_at
+            "pull_request_url": preview_data.get("pr_url"),
+            "opened_at": patch.updated_at,
+            "pr_preview": preview_data,
         }, status=status.HTTP_200_OK)
+
+    @action(detail=True, methods=['post'])
+    def verify(self, request, pk=None):
+        """Execute isolated worktree patch validation and return updated Patch."""
+        from core.services.verifier import SandboxVerificationService
+
+        patch = self.get_object()
+        SandboxVerificationService.run_verification(patch)
+        patch.refresh_from_db()
+        return Response(PatchSerializer(patch).data, status=status.HTTP_200_OK)
 
     @action(detail=True, methods=['post'])
     def create_pr_preview(self, request, pk=None):
@@ -344,27 +356,34 @@ class PatchViewSet(viewsets.ModelViewSet):
             logger.info("[PR] Returning preview")
             return Response(preview_data, status=status.HTTP_200_OK)
         except GitCommandError as e:
-            logger.error(f"[PR] Error in stage {e.stage}: {e.human_message}")
+            logger.error(f"[PR] Error in stage {e.stage} ({e.error_code}): {e.human_message}")
             return Response({
                 "success": False,
+                "error_code": e.error_code,
+                "message": e.human_message,
+                "operation": e.stage,
+                "retryable": e.retryable,
+                "details": {
+                    "exit_code": e.result.exit_code,
+                    "duration_ms": e.result.duration_ms,
+                    "stderr": e.result.stderr[:500] if e.result.stderr else "",
+                },
                 "stage": e.stage,
-                "command": e.result.command,
-                "stdout": e.result.stdout,
-                "stderr": e.result.stderr,
-                "exit_code": e.result.exit_code,
-                "duration_ms": e.result.duration_ms,
                 "category": e.category,
                 "reason": e.reason,
                 "human_message": e.human_message,
-                "possible_fixes": e.possible_fixes
-            }, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+                "possible_fixes": e.possible_fixes,
+            }, status=status.HTTP_422_UNPROCESSABLE_ENTITY if not e.retryable else status.HTTP_502_BAD_GATEWAY)
         except Exception as e:
             logger.error(f"[PR] Unknown error: {str(e)}")
             return Response({
                 "success": False,
+                "error_code": "INTERNAL_ERROR",
+                "message": "An unexpected server error occurred.",
+                "operation": "create_pr_preview",
+                "retryable": True,
                 "stage": "unknown",
-                "error": str(e),
-                "human_message": "An unexpected server error occurred."
+                "human_message": "An unexpected server error occurred.",
             }, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
     @action(detail=False, methods=['post'])
@@ -380,26 +399,26 @@ class PatchViewSet(viewsets.ModelViewSet):
         except Vulnerability.DoesNotExist:
             return Response({"error": "Vulnerability not found"}, status=status.HTTP_404_NOT_FOUND)
             
-        existing_patch = Patch.objects.filter(vulnerability=vuln).first()
-        if existing_patch:
-            is_legacy = False
-            if not existing_patch.ai_response_json:
-                is_legacy = True
-            elif not existing_patch.ai_response_json.get("patch") and not existing_patch.ai_response_json.get("fallback_fix"):
-                is_legacy = True
-            elif existing_patch.diff_content and "--- a/file" in existing_patch.diff_content:
-                is_legacy = True
-                
-            if is_legacy:
-                existing_patch.delete()
-                existing_patch = None
+        force_regen = bool(request.data.get('force'))
+        existing_patch = None
+        if not force_regen:
+            candidate = Patch.objects.filter(vulnerability=vuln).order_by('-created_at').first()
+            if candidate and candidate.status != 'REJECTED' and (candidate.diff_content or '').strip():
+                meta_status = ((candidate.ai_response_json or {}).get('metadata') or {}).get('status')
+                has_fallback_text = (
+                    'fallback' in (candidate.diff_content or '').lower()
+                    or 'fallback explanation due to an llm invocation error' in (candidate.explanation or '').lower()
+                )
+                if candidate.ai_response_json and meta_status == 'success' and not has_fallback_text:
+                    existing_patch = candidate
 
         if existing_patch:
             metadata = existing_patch.ai_response_json.get("metadata", {}) if existing_patch.ai_response_json else {}
             return Response({
-                "success": metadata.get("status", "success") == "success",
-                "status": metadata.get("status", "success"),
-                "source": metadata.get("source", "groq"),
+                "success": True,
+                "status": existing_patch.status,
+                "generation_status": metadata.get("generation_status", "GENERATED"),
+                "source": metadata.get("source", os.environ.get("LLM_PROVIDER", "openrouter")),
                 "retry_count": metadata.get("retry_count", 0),
                 "patch_id": existing_patch.id,
                 "explanation": existing_patch.explanation,
@@ -407,9 +426,9 @@ class PatchViewSet(viewsets.ModelViewSet):
                 "unified_diff": existing_patch.diff_content,
                 "split_diff": existing_patch.diff_content,
                 "patched_code": existing_patch.ai_response_json.get("patch", "") if existing_patch.ai_response_json else "",
-                "fallback_patch": existing_patch.ai_response_json.get("fallback_fix", None) if existing_patch.ai_response_json else None,
                 "confidence": existing_patch.ai_response_json.get("confidence", 0) if existing_patch.ai_response_json else 0,
                 "validation": existing_patch.ai_response_json.get("validation", {}) if existing_patch.ai_response_json else {},
+                "metadata": metadata,
                 "risk_reduction": "High"
             }, status=status.HTTP_200_OK)
 
@@ -417,9 +436,10 @@ class PatchViewSet(viewsets.ModelViewSet):
             patch = GitPatchService.generate_patch(vuln)
             metadata = patch.ai_response_json.get("metadata", {})
             return Response({
-                "success": metadata.get("status", "success") == "success",
-                "status": metadata.get("status", "success"),
-                "source": metadata.get("source", "groq"),
+                "success": True,
+                "status": patch.status,
+                "generation_status": metadata.get("generation_status", "GENERATED"),
+                "source": metadata.get("source", os.environ.get("LLM_PROVIDER", "openrouter")),
                 "retry_count": metadata.get("retry_count", 0),
                 "patch_id": patch.id,
                 "explanation": patch.explanation,
@@ -427,20 +447,37 @@ class PatchViewSet(viewsets.ModelViewSet):
                 "unified_diff": patch.diff_content,
                 "split_diff": patch.diff_content,
                 "patched_code": patch.ai_response_json.get("patch", ""),
-                "fallback_patch": patch.ai_response_json.get("fallback_fix", None),
                 "confidence": patch.ai_response_json.get("confidence", 0),
                 "validation": patch.ai_response_json.get("validation", {}),
+                "metadata": metadata,
                 "risk_reduction": "High"
             }, status=status.HTTP_201_CREATED)
-        except Exception as e:
-            from ai.security.report_generator import generate_fallback_fix
-            fallback = generate_fallback_fix(vuln)
+        except PatchGenerationError as e:
+            http_status = (
+                status.HTTP_402_PAYMENT_REQUIRED
+                if e.error_code == "INSUFFICIENT_QUOTA"
+                else status.HTTP_424_FAILED_DEPENDENCY
+                if not e.retryable
+                else status.HTTP_502_BAD_GATEWAY
+            )
             return Response({
                 "success": False,
+                "error": str(e),
+                "error_code": e.error_code,
+                "message": str(e),
                 "reason": str(e),
-                "fallback_used": True,
-                "fallback_response": fallback
-            }, status=status.HTTP_201_CREATED)
+                "retryable": e.retryable,
+                "provider": e.provider,
+            }, status=http_status)
+        except Exception as e:
+            return Response({
+                "success": False,
+                "error": str(e),
+                "error_code": "PATCH_GENERATION_FAILED",
+                "message": str(e),
+                "reason": str(e),
+                "retryable": True,
+            }, status=status.HTTP_502_BAD_GATEWAY)
 
 
 # ---------------------------------------------------------------------------

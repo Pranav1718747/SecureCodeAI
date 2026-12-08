@@ -62,17 +62,23 @@ python backend/manage.py migrate --noinput
 echo "==> Seeding initial user credentials..."
 python scripts/seed_db.py || true
 
-echo "==> Starting memory-optimized Celery worker in background..."
+echo "==> Starting memory-optimized Celery solo worker with auto-restart in background..."
 (
   cd backend
-  celery -A config worker -l INFO \
-    --concurrency=1 \
-    --prefetch-multiplier=1 \
-    --max-tasks-per-child=20 \
-    --without-gossip \
-    --without-mingle \
-    --without-heartbeat || echo "WARNING: Celery worker exited; web service continues running."
+  while true; do
+    celery -A config worker -l INFO \
+      --pool=solo \
+      --concurrency=1 \
+      --prefetch-multiplier=1 \
+      --without-gossip \
+      --without-mingle \
+      --without-heartbeat || true
+    echo "WARNING: Celery worker exited; restarting in 5s to keep scan queue serviced..." >&2
+    sleep 5
+  done
 ) &
+CELERY_SUPERVISOR_PID=$!
+trap 'kill "${CELERY_SUPERVISOR_PID}" 2>/dev/null || true' EXIT TERM INT
 
 echo "==> Starting Daphne ASGI server on port ${PORT:-8000}..."
 cd backend

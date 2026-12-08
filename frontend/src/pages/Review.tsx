@@ -124,9 +124,11 @@ const WorkspaceLayout = ({ scanId }: { scanId: string }) => {
 
   const [isGeneratingPatch, setIsGeneratingPatch] = useState(false);
   const [generationError, setGenerationError] = useState<any | null>(null);
+  const [isVerifyingPatch, setIsVerifyingPatch] = useState(false);
 
   // PR generation state
   const [isCreatingPR, setIsCreatingPR] = useState(false);
+  const [prError, setPrError] = useState<any | null>(null);
 
   // Reset selected vulnerability and patches cleanly when switching scans
   useEffect(() => {
@@ -134,6 +136,7 @@ const WorkspaceLayout = ({ scanId }: { scanId: string }) => {
     setPatches({});
     setActiveTab('code');
     setGenerationError(null);
+    setPrError(null);
   }, [scanId]);
 
   useEffect(() => {
@@ -142,10 +145,28 @@ const WorkspaceLayout = ({ scanId }: { scanId: string }) => {
         if (prev && vulnerabilities.some((v) => v.id === prev.id)) {
           return prev;
         }
+        try {
+          const savedId = window.sessionStorage.getItem(`securecode.selectedVuln.${scanId}`);
+          if (savedId) {
+            const matched = vulnerabilities.find((v) => v.id === savedId);
+            if (matched) return matched;
+          }
+        } catch {
+          // ignore storage unavailability
+        }
         return vulnerabilities[0];
       });
     }
   }, [scanId, vulnerabilitiesScanId, vulnerabilities]);
+
+  useEffect(() => {
+    if (!scanId || !selectedVuln?.id) return;
+    try {
+      window.sessionStorage.setItem(`securecode.selectedVuln.${scanId}`, selectedVuln.id);
+    } catch {
+      // ignore storage unavailability
+    }
+  }, [scanId, selectedVuln?.id]);
 
   useEffect(() => {
     let cancelled = false;
@@ -160,7 +181,7 @@ const WorkspaceLayout = ({ scanId }: { scanId: string }) => {
       if (vulnerabilitiesScanId !== scanId) {
         dispatch(fetchVulnerabilities(scanId));
       }
-      patchService.getPatches().then((patchesData) => {
+      patchService.getPatches(undefined, scanId).then((patchesData) => {
         if (cancelled) return;
         const patchesMap: Record<string, Patch> = {};
         patchesData.results.forEach((p) => {
@@ -180,31 +201,56 @@ const WorkspaceLayout = ({ scanId }: { scanId: string }) => {
   const patch = selectedVuln ? patches[selectedVuln.id] : null;
   const prData = patch?.pr_preview_data || (patch?.status === 'PR_PREVIEW' && patch?.ai_response_json);
 
-  const handleGeneratePatch = async () => {
-    if (!selectedVuln) return;
+  // Clear stale patch/PR errors when switching vulnerabilities
+  useEffect(() => {
+    setGenerationError(null);
+    setPrError(null);
+  }, [selectedVuln?.id]);
+
+  const handleGeneratePatch = async (force = false) => {
+    if (!selectedVuln || isGeneratingPatch) return;
     setIsGeneratingPatch(true);
     setGenerationError(null);
+    setPrError(null);
     setActiveTab('patch');
 
     try {
-      const generatedPatch = await patchService.generatePatch(selectedVuln.id);
+      const generatedPatch = await patchService.generatePatch(selectedVuln.id, force);
       setPatches((prev) => ({
         ...prev,
         [selectedVuln.id]: generatedPatch,
       }));
     } catch (err: any) {
       setGenerationError(
-        err.response?.data?.error || err.message || 'Network error while generating patch'
+        err.response?.data || err.message || 'Network error while generating patch'
       );
     } finally {
       setIsGeneratingPatch(false);
     }
   };
 
+  const handleVerifyPatch = async () => {
+    if (!patch || !patch.id || isVerifyingPatch) return;
+    setIsVerifyingPatch(true);
+    try {
+      const updatedPatch = await patchService.verifyPatch(patch.id);
+      setPatches((prev) => ({
+        ...prev,
+        [updatedPatch.vulnerability]: updatedPatch,
+      }));
+    } catch (err: any) {
+      setGenerationError(
+        err.response?.data || err.message || 'Failed to execute patch validation'
+      );
+    } finally {
+      setIsVerifyingPatch(false);
+    }
+  };
+
   const handleCreatePR = async () => {
-    if (!patch) return;
+    if (!patch || !patch.id || isCreatingPR) return;
     setIsCreatingPR(true);
-    setGenerationError(null);
+    setPrError(null);
     try {
       const previewData = await patchService.createPRPreview(patch.id);
       setPatches((prev) => ({
@@ -221,18 +267,25 @@ const WorkspaceLayout = ({ scanId }: { scanId: string }) => {
       setActiveTab('pr');
     } catch (err: any) {
       setIsCreatingPR(false);
-      setGenerationError(err.response?.data || err.message || 'Failed to create Pull Request');
+      setPrError(err.response?.data || err.message || 'Failed to create Pull Request');
     }
   };
+
+  const hasValidPatchDiff = Boolean(
+    patch &&
+      patch.status !== 'REJECTED' &&
+      (patch.diff_content || '').trim().length > 0 &&
+      !String(patch.id).startsWith('fallback-')
+  );
 
   return (
     <div className="flex flex-col h-[calc(100vh-4rem)] max-h-[calc(100vh-4rem)] bg-[#070B16] text-[#F8FAFC] font-sans overflow-hidden antialiased">
       <StickyActionBar
         scanId={scanId}
         repoId={repoId}
-        hasPatch={!!patch}
+        hasPatch={hasValidPatchDiff}
         isGeneratingPatch={isGeneratingPatch}
-        onGeneratePatch={handleGeneratePatch}
+        onGeneratePatch={() => handleGeneratePatch(false)}
       />
 
       {scan.status === 'FAILED' && (
@@ -266,16 +319,17 @@ const WorkspaceLayout = ({ scanId }: { scanId: string }) => {
       <div className="flex flex-1 min-h-0 overflow-hidden">
         {/* LEFT PANEL - Vulnerability Explorer */}
         <div className="w-[320px] lg:w-[400px] shrink-0 border-r border-white/[0.08] flex flex-col z-20 bg-[#111827]">
-          <VulnerabilityExplorer
-            vulnerabilities={vulnerabilities}
-            patches={patches}
-            selectedVulnId={selectedVuln?.id || null}
-            onSelect={(vuln) => {
-              setSelectedVuln(vuln);
-              setActiveTab('code');
-              setGenerationError(null);
-            }}
-          />
+              <VulnerabilityExplorer
+                vulnerabilities={vulnerabilities}
+                patches={patches}
+                selectedVulnId={selectedVuln?.id || null}
+                onSelect={(vuln) => {
+                  setSelectedVuln(vuln);
+                  setActiveTab('code');
+                  setGenerationError(null);
+                  setPrError(null);
+                }}
+              />
         </div>
 
         {/* RIGHT PANEL - Investigation Workspace */}
@@ -295,14 +349,22 @@ const WorkspaceLayout = ({ scanId }: { scanId: string }) => {
                   <AIPatchTab
                     patch={patch}
                     isGenerating={isGeneratingPatch}
-                    onGenerate={handleGeneratePatch}
+                    onGenerate={() => handleGeneratePatch(false)}
+                    onRegenerate={() => handleGeneratePatch(true)}
                     error={generationError}
+                    prError={prError}
+                    onClearPrError={() => setPrError(null)}
                     isCreatingPR={isCreatingPR}
                     onCreatePR={handleCreatePR}
                   />
                 )}
                 {activeTab === 'validation' && patch && (
-                  <ValidationTab vuln={selectedVuln} patch={patch} />
+                  <ValidationTab
+                    vuln={selectedVuln}
+                    patch={patch}
+                    isVerifying={isVerifyingPatch}
+                    onVerify={handleVerifyPatch}
+                  />
                 )}
                 {activeTab === 'simulation' && <AttackSimulationTab vuln={selectedVuln} patch={patch} />}
                 {activeTab === 'pr' && prData && <PullRequestTab prData={prData} />}

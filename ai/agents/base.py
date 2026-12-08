@@ -37,7 +37,7 @@ _NON_RETRYABLE_ERROR_NAMES = {
     "NotFoundError",
 }
 _RETRYABLE_ERROR_NAMES = {"RateLimitError", "APIConnectionError", "APITimeoutError", "InternalServerError"}
-_RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
+_RETRYABLE_STATUS_CODES = {408, 429, 500, 502, 503, 504}
 DEFAULT_GROQ_MODEL = "qwen/qwen3.8-27b"
 
 
@@ -171,16 +171,23 @@ def _classify_error(exc: Exception, provider: str = "groq", model_id: Optional[s
     provider_code = details["provider_error_code"]
     provider_label = "OpenRouter" if provider == "openrouter" else "Groq"
 
+    if isinstance(exc, (json.JSONDecodeError, ValidationError)):
+        short_reason = redact_secrets(str(exc)).replace("\n", " ")[:220]
+        return "MALFORMED_RESPONSE", f"Model returned malformed or schema-invalid JSON output ({short_reason}).", details
     if isinstance(exc, ValueError) and ("API_KEY" in safe_err or "missing" in safe_err.lower()):
         if "Empty completion" in safe_err:
             return "MALFORMED_RESPONSE", f"{provider_label} returned an empty response.", details
         return "MISSING_API_KEY", safe_err, details
-    if exc_name in ("AuthenticationError", "PermissionDeniedError") or status_code in (401, 403):
+    if exc_name == "AuthenticationError" or status_code == 401:
         return "INVALID_API_KEY", f"{provider_label} authentication failed (invalid or unauthorized API key).", details
+    if exc_name == "PermissionDeniedError" or status_code == 403:
+        return "ACCESS_DENIED", f"{provider_label} access denied (HTTP 403): {safe_err[:180]}", details
     if status_code == 402 or _is_quota_message(safe_err):
-        return "INSUFFICIENT_QUOTA", f"{provider_label} account quota or credits exhausted.", details
+        detail = f": {safe_err[:180]}" if safe_err else "."
+        return "INSUFFICIENT_QUOTA", f"{provider_label} account quota or credits exhausted{detail}", details
     if exc_name == "NotFoundError" or status_code == 404 or provider_code == "model_not_found":
-        if provider_code == "model_not_found" or "model" in safe_err.lower():
+        err_lower = safe_err.lower()
+        if provider_code == "model_not_found" or "model" in err_lower or "no endpoints found" in err_lower:
             return (
                 "MODEL_NOT_FOUND",
                 f"{provider_label} model '{model_id or 'unknown'}' unavailable (HTTP 404): {safe_err[:180]}",
@@ -197,12 +204,10 @@ def _classify_error(exc: Exception, provider: str = "groq", model_id: Optional[s
         return "RATE_LIMIT", f"{provider_label} API rate limit exceeded. Retrying or falling back.", details
     if status_code in (500, 502, 503, 504) or exc_name == "InternalServerError":
         return "PROVIDER_UNAVAILABLE", f"{provider_label} service temporarily unavailable (HTTP {status_code or 503}).", details
-    if exc_name == "APITimeoutError" or isinstance(exc, (TimeoutError, httpx.TimeoutException)):
+    if exc_name == "APITimeoutError" or status_code == 408 or isinstance(exc, (TimeoutError, httpx.TimeoutException)):
         return "TIMEOUT", f"{provider_label} API request timed out.", details
     if exc_name == "APIConnectionError" or isinstance(exc, (ConnectionError, httpx.ConnectError, httpx.NetworkError)):
         return "CONNECTION_ERROR", f"Unable to reach {provider_label} API due to a network/connection error.", details
-    if isinstance(exc, (json.JSONDecodeError, ValidationError)):
-        return "MALFORMED_RESPONSE", "Model returned malformed or schema-invalid JSON output.", details
     if exc_name == "BadRequestError" or status_code == 400:
         return "BAD_REQUEST", f"{provider_label} API rejected request: {safe_err[:200]}", details
     return "API_ERROR", safe_err[:250] or exc_name, details
@@ -223,6 +228,7 @@ class AgentInvocationError(Exception):
         self.original_exception = original_exception
         self.retry_count = retry_count
         self.is_retryable_failure = is_retryable_failure
+        self.retryable = is_retryable_failure
         self.error_code = error_code
 
 
@@ -264,6 +270,8 @@ class _OpenRouterChatCompletionsClient:
         }
         if response_format:
             payload["response_format"] = response_format
+        if model.endswith(":free"):
+            payload["reasoning"] = {"effort": "low"}
 
         with httpx.Client(timeout=timeout_cfg) as http_client:
             resp = http_client.post(f"{self.base_url}/chat/completions", headers=headers, json=payload)
@@ -281,16 +289,54 @@ class _OpenRouterChatCompletionsClient:
         body = resp.json()
         choices_raw = body.get("choices") or []
         content = ""
+        finish_reason = None
         if choices_raw and isinstance(choices_raw[0], dict):
             content = (choices_raw[0].get("message") or {}).get("content") or ""
+            finish_reason = choices_raw[0].get("finish_reason")
         usage_raw = body.get("usage") or {}
         return SimpleNamespace(
-            choices=[SimpleNamespace(message=SimpleNamespace(content=content))],
+            choices=[SimpleNamespace(message=SimpleNamespace(content=content), finish_reason=finish_reason)],
             usage=SimpleNamespace(
                 prompt_tokens=int(usage_raw.get("prompt_tokens") or 0),
                 completion_tokens=int(usage_raw.get("completion_tokens") or 0),
             ),
         )
+
+
+def resolve_llm_provider(has_openrouter_client: bool = False, has_groq_client: bool = False) -> str:
+    """Resolve active LLM provider deterministically without silent cross-provider fallback."""
+    if has_openrouter_client:
+        return "openrouter"
+    if has_groq_client:
+        return "groq"
+    explicit = os.environ.get("LLM_PROVIDER", "").strip().lower()
+    if explicit:
+        if explicit not in ("openrouter", "groq"):
+            raise ValueError(f"Unsupported LLM_PROVIDER '{explicit}'. Expected 'openrouter' or 'groq'.")
+        return explicit
+    if os.environ.get("OPENROUTER_API_KEY", "").strip():
+        return "openrouter"
+    if os.environ.get("GROQ_API_KEY", "").strip():
+        return "groq"
+    return "openrouter"
+
+
+def resolve_llm_model(provider: str) -> str:
+    """Resolve canonical model ID for the given provider from environment configuration."""
+    if provider == "openrouter":
+        return (
+            os.environ.get("OPENROUTER_MODEL", "").strip()
+            or os.environ.get("OPENROUTER_MODEL_ID", "").strip()
+            or os.environ.get("LLM_MODEL_ID", "").strip()
+            or "openai/gpt-4o-mini"
+        )
+    if provider == "groq":
+        return (
+            os.environ.get("GROQ_MODEL", "").strip()
+            or os.environ.get("LLM_MODEL_ID", "").strip()
+            or DEFAULT_GROQ_MODEL
+        )
+    raise ValueError(f"Unsupported provider '{provider}' for model resolution.")
 
 
 class BaseAgent(ABC):
@@ -307,7 +353,8 @@ class BaseAgent(ABC):
         self._explicit_model_id = model_id
         self.region_name = region_name or os.environ.get("AWS_REGION_NAME", "us-east-1")
         self.temperature = temperature
-        self.max_tokens = max_tokens
+        env_max_tokens = os.environ.get("LLM_MAX_TOKENS", "").strip()
+        self.max_tokens = int(env_max_tokens) if env_max_tokens else max_tokens
         self.timeout = float(
             timeout if timeout is not None else os.environ.get("LLM_REQUEST_TIMEOUT_SECONDS", "25.0")
         )
@@ -316,33 +363,17 @@ class BaseAgent(ABC):
 
     @property
     def provider(self) -> str:
-        """Resolve active LLM provider cleanly without assuming Groq-only deployments."""
-        if self._groq_client is not None:
-            return "groq"
-        explicit = os.environ.get("LLM_PROVIDER", "").strip().lower()
-        if explicit in ("openrouter", "groq"):
-            return explicit
-        has_openrouter = bool(os.environ.get("OPENROUTER_API_KEY", "").strip())
-        has_groq = bool(os.environ.get("GROQ_API_KEY", "").strip())
-        if has_openrouter and not has_groq:
-            return "openrouter"
-        return "groq"
+        """Resolve active LLM provider with OpenRouter as primary default."""
+        return resolve_llm_provider(
+            has_openrouter_client=self._openrouter_client is not None,
+            has_groq_client=self._groq_client is not None,
+        )
 
     @property
     def model_id(self) -> str:
         if self._explicit_model_id:
             return self._explicit_model_id
-        if self.provider == "openrouter":
-            or_model = os.environ.get("OPENROUTER_MODEL_ID", "").strip()
-            if or_model:
-                return or_model
-            env_model = os.environ.get("LLM_MODEL_ID", "").strip()
-            return env_model or "meta-llama/llama-3.1-8b-instruct:free"
-        groq_model = os.environ.get("GROQ_MODEL", "").strip()
-        if groq_model:
-            return groq_model
-        env_model = os.environ.get("LLM_MODEL_ID", "").strip()
-        return env_model or DEFAULT_GROQ_MODEL
+        return resolve_llm_model(self.provider)
 
     @property
     def client(self) -> Any:
@@ -441,11 +472,16 @@ class BaseAgent(ABC):
                     timeout_seconds=self.timeout,
                     status="IN_PROGRESS",
                 )
+                effective_max_tokens = (
+                    max(self.max_tokens, 16384)
+                    if active_provider == "openrouter" and active_model.endswith(":free")
+                    else self.max_tokens
+                )
                 response = self.client.chat.completions.create(
                     model=active_model,
                     messages=[{"role": "user", "content": enriched_prompt}],
                     temperature=self.temperature,
-                    max_tokens=self.max_tokens,
+                    max_tokens=effective_max_tokens,
                     response_format={"type": "json_object"},
                     timeout=self.timeout,
                 )
@@ -462,8 +498,11 @@ class BaseAgent(ABC):
 
                 choices = getattr(response, "choices", None) or []
                 completion_text = choices[0].message.content if choices else ""
+                finish_reason = getattr(choices[0], "finish_reason", None) if choices else None
                 if not completion_text or not str(completion_text).strip():
-                    raise ValueError("Empty completion returned by LLM.")
+                    raise ValueError(
+                        f"Empty completion returned by LLM (finish_reason={finish_reason})."
+                    )
                 parsed_result = self._parse_response(str(completion_text), response_schema)
                 log.info(
                     "llm_provider.response_parsed",

@@ -183,6 +183,8 @@ class ScanOrchestrationService:
             logger.info("execute_scan.already_terminal", scan_id=str(scan_id), status=scan.status)
             return
 
+        from ai.agents.base import resolve_llm_provider, resolve_llm_model
+
         resolved_task_id = task_id or scan.task_id
         lifecycle = ScanLifecycleManager(scan_id, notifier=self.notifier, task_id=resolved_task_id)
 
@@ -191,14 +193,8 @@ class ScanOrchestrationService:
         final_error: Optional[str] = None
         ai_status_val = "PENDING"
         ai_error_val: Optional[str] = None
-        ai_provider_val: Optional[str] = os.environ.get("LLM_PROVIDER") or (
-            "openrouter" if os.environ.get("OPENROUTER_API_KEY") and not os.environ.get("GROQ_API_KEY") else "groq"
-        )
-        ai_model_val: Optional[str] = (
-            os.environ.get("OPENROUTER_MODEL_ID") or os.environ.get("LLM_MODEL_ID") or "meta-llama/llama-3.1-8b-instruct:free"
-            if ai_provider_val == "openrouter"
-            else os.environ.get("GROQ_MODEL") or os.environ.get("LLM_MODEL_ID") or "qwen/qwen3.8-27b"
-        )
+        ai_provider_val: Optional[str] = resolve_llm_provider()
+        ai_model_val: Optional[str] = resolve_llm_model(ai_provider_val)
         metadata_summary: dict = dict(scan.analysis_metadata or {})
         deterministic_findings_saved = 0
         scan_start_mono = time.monotonic()
@@ -373,7 +369,15 @@ class ScanOrchestrationService:
             if final_state.errors:
                 fatal_errs = [
                     e for e in final_state.errors
-                    if e.error_code in ("MISSING_API_KEY", "INVALID_API_KEY", "INSUFFICIENT_QUOTA", "MODEL_NOT_FOUND", "RESOURCE_NOT_FOUND")
+                    if e.error_code in (
+                        "MISSING_API_KEY",
+                        "INVALID_API_KEY",
+                        "ACCESS_DENIED",
+                        "INSUFFICIENT_QUOTA",
+                        "MODEL_NOT_FOUND",
+                        "RESOURCE_NOT_FOUND",
+                        "MALFORMED_RESPONSE",
+                    )
                 ]
                 first_err = fatal_errs[0] if fatal_errs else final_state.errors[0]
                 safe_msg = redact_secrets(first_err.message)

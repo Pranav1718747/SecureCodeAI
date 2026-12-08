@@ -321,14 +321,28 @@ if not DEBUG and not TESTING and not _COLLECTING_STATIC:
         raise ImproperlyConfigured("REDIS_URL environment variable must be a valid redis:// or rediss:// URL in production.")
 
 # Validate AI provider configuration safely without logging secrets
+LLM_PROVIDER = os.environ.get("LLM_PROVIDER", "openrouter").strip().lower()
 GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "").strip()
 OPENROUTER_API_KEY = os.environ.get("OPENROUTER_API_KEY", "").strip()
+OPENROUTER_MODEL = os.environ.get(
+    "OPENROUTER_MODEL",
+    os.environ.get("OPENROUTER_MODEL_ID", os.environ.get("LLM_MODEL_ID", "openai/gpt-4o-mini")),
+).strip()
 GROQ_MODEL = os.environ.get("GROQ_MODEL", os.environ.get("LLM_MODEL_ID", "qwen/qwen3.8-27b")).strip()
-if not DEBUG and not TESTING and not _COLLECTING_STATIC and not GROQ_API_KEY and not OPENROUTER_API_KEY:
+if not DEBUG and not TESTING and not _COLLECTING_STATIC:
     import logging as _stdlib_logging
-    _stdlib_logging.getLogger(__name__).warning(
-        "STARTUP WARNING: Neither GROQ_API_KEY nor OPENROUTER_API_KEY is set; scans will retain deterministic findings and mark AI analysis unavailable."
-    )
+    if LLM_PROVIDER == "openrouter" and not OPENROUTER_API_KEY:
+        _stdlib_logging.getLogger(__name__).warning(
+            "STARTUP WARNING: LLM_PROVIDER=openrouter but OPENROUTER_API_KEY is missing; scans will retain deterministic findings and mark AI analysis unavailable."
+        )
+    elif LLM_PROVIDER == "groq" and not GROQ_API_KEY:
+        _stdlib_logging.getLogger(__name__).warning(
+            "STARTUP WARNING: LLM_PROVIDER=groq but GROQ_API_KEY is missing; scans will retain deterministic findings and mark AI analysis unavailable."
+        )
+    elif not GROQ_API_KEY and not OPENROUTER_API_KEY:
+        _stdlib_logging.getLogger(__name__).warning(
+            "STARTUP WARNING: Neither OPENROUTER_API_KEY nor GROQ_API_KEY is set; scans will retain deterministic findings and mark AI analysis unavailable."
+        )
 CELERY_BROKER_URL = os.environ.get("CELERY_BROKER_URL", REDIS_URL)
 CELERY_RESULT_BACKEND = os.environ.get("CELERY_RESULT_BACKEND", REDIS_URL)
 CELERY_ACCEPT_CONTENT = ["json"]
