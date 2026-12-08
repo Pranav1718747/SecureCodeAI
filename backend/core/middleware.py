@@ -2,6 +2,7 @@
 
 import json
 import logging
+from django.http import RawPostDataException
 from django.utils.deprecation import MiddlewareMixin
 
 logger = logging.getLogger(__name__)
@@ -22,15 +23,25 @@ class AuditLoggingMiddleware(MiddlewareMixin):
                 from core.services.audit import AuditLoggerService
                 try:
                     payload = None
-                    if request.body:
+                    try:
+                        raw_body = request.body
+                    except RawPostDataException:
+                        raw_body = None
+
+                    if raw_body:
                         try:
-                            payload = json.loads(request.body)
+                            payload = json.loads(raw_body)
                         except json.JSONDecodeError:
                             pass
 
-                    # Mask sensitive keys
-                    if isinstance(payload, dict) and 'password' in payload:
-                        payload['password'] = '***'
+                    # Mask sensitive authentication keys before persisting audit payload
+                    if isinstance(payload, dict):
+                        for sensitive_key in (
+                            'password', 'confirm_password', 'new_password',
+                            'old_password', 'token', 'refresh', 'access', 'sso_token',
+                        ):
+                            if sensitive_key in payload:
+                                payload[sensitive_key] = '***'
                     
                     org = request.user.organization
                     ip = request.META.get('REMOTE_ADDR', '0.0.0.0')

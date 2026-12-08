@@ -367,7 +367,9 @@ class PatchViewSet(viewsets.ModelViewSet):
             return Response({"error": "vulnerability_id is required"}, status=status.HTTP_400_BAD_REQUEST)
             
         try:
-            vuln = Vulnerability.objects.get(id=vuln_id)
+            vuln = Vulnerability.objects.filter(
+                scan__repository__organization=request.user.organization
+            ).get(id=vuln_id)
         except Vulnerability.DoesNotExist:
             return Response({"error": "Vulnerability not found"}, status=status.HTTP_404_NOT_FOUND)
             

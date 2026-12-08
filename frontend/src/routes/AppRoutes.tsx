@@ -1,21 +1,55 @@
+import { ReactNode } from 'react';
 import { Routes, Route, Navigate } from 'react-router-dom';
+import { useSelector } from 'react-redux';
+import { RootState } from '../store';
 import { AuthLayout } from '../layouts/AuthLayout';
 import { MainLayout } from '../layouts/MainLayout';
 
 // Pages
 import { LoginPage } from '../pages/Login';
+import { RegisterPage } from '../pages/Register';
+import { ForgotPasswordPage } from '../pages/ForgotPassword';
+import { ResetPasswordPage } from '../pages/ResetPassword';
+import { VerifyEmailPage } from '../pages/VerifyEmail';
 import { DashboardPage } from '../pages/Dashboard';
 import { RepositoryPage } from '../pages/Repository';
 import { ReviewPage } from '../pages/Review';
 import { TrainingPage } from '../pages/Training';
 import { SettingsPage } from '../pages/Settings';
 
+const GuestOnlyRoute = ({ children }: { children: ReactNode }) => {
+  const { isAuthenticated, isInitialized } = useSelector((state: RootState) => state.auth);
+
+  if (isInitialized && isAuthenticated) {
+    return <Navigate to="/dashboard" replace />;
+  }
+  return <>{children}</>;
+};
+
 export const AppRoutes = () => {
   return (
     <Routes>
-      {/* Public Routes */}
+      {/* Public Auth Routes */}
       <Route element={<AuthLayout />}>
-        <Route path="/login" element={<LoginPage />} />
+        <Route
+          path="/login"
+          element={
+            <GuestOnlyRoute>
+              <LoginPage />
+            </GuestOnlyRoute>
+          }
+        />
+        <Route
+          path="/register"
+          element={
+            <GuestOnlyRoute>
+              <RegisterPage />
+            </GuestOnlyRoute>
+          }
+        />
+        <Route path="/forgot-password" element={<ForgotPasswordPage />} />
+        <Route path="/reset-password" element={<ResetPasswordPage />} />
+        <Route path="/verify-email" element={<VerifyEmailPage />} />
       </Route>
 
       {/* Protected Routes */}

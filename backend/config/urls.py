@@ -56,6 +56,9 @@ urlpatterns = [
     path("api/v1/health/", health_check, name="health-check"),
     path("api/debug/github", debug_github, name="debug-github"),
     
+    # Auth alias routes (/api/auth/register/, /api/auth/login/, password-reset, verify-email)
+    path("api/auth/", include(("accounts.urls", "accounts"), namespace="auth")),
+
     # App 1: Accounts (Auth, Multi-Tenancy, API Keys)
     path("api/v1/accounts/", include("accounts.urls")),
     

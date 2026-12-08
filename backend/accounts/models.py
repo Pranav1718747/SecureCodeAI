@@ -2,6 +2,7 @@
 
 from django.db import models
 from django.contrib.auth.models import AbstractUser, BaseUserManager
+from django.utils import timezone
 from core.base_models import TimeStampedModel
 
 
@@ -36,7 +37,7 @@ class UserManager(BaseUserManager):
     def create_user(self, email, password=None, **extra_fields):
         if not email:
             raise ValueError("The Email field must be set")
-        email = self.normalize_email(email)
+        email = self.normalize_email(email).lower()
         user = self.model(email=email, **extra_fields)
         user.set_password(password)
         user.save(using=self._db)
@@ -46,6 +47,7 @@ class UserManager(BaseUserManager):
         extra_fields.setdefault('is_staff', True)
         extra_fields.setdefault('is_superuser', True)
         extra_fields.setdefault('role', 'ORG_ADMIN')
+        extra_fields.setdefault('email_verified', True)
         
         if extra_fields.get('is_staff') is not True:
             raise ValueError('Superuser must have is_staff=True.')
@@ -56,6 +58,16 @@ class UserManager(BaseUserManager):
 
 
 class User(AbstractUser, TimeStampedModel):
+    ROLE_CHOICES = [
+        ("USER", "Standard User"),
+        ("DEVELOPER", "Developer"),
+        ("SECURITY_ANALYST", "Security Analyst"),
+        ("SECURITY_LEAD", "Security Lead"),
+        ("AUDITOR", "Auditor"),
+        ("ORG_ADMIN", "Organization Admin"),
+        ("ADMIN", "Platform Administrator"),
+    ]
+
     username = None  # Remove username field
     first_name = models.CharField(max_length=150)
     last_name = models.CharField(max_length=150)
@@ -64,21 +76,41 @@ class User(AbstractUser, TimeStampedModel):
     role = models.CharField(
         max_length=50, 
         default="DEVELOPER",
-        choices=[
-            ("ORG_ADMIN", "Organization Admin"),
-            ("SECURITY_LEAD", "Security Lead"),
-            ("DEVELOPER", "Developer"),
-            ("AUDITOR", "Auditor"),
-        ]
+        choices=ROLE_CHOICES,
     )
+    email_verified = models.BooleanField(default=True)
 
     USERNAME_FIELD = "email"
     REQUIRED_FIELDS = ["first_name", "last_name"]
 
     objects = UserManager()
 
+    @property
+    def full_name(self) -> str:
+        return f"{self.first_name} {self.last_name}".strip()
+
     def __str__(self):
         return self.email
+
+
+class EmailVerificationToken(TimeStampedModel):
+    user = models.ForeignKey(User, on_delete=models.CASCADE, related_name="verification_tokens")
+    token_hash = models.CharField(max_length=64, unique=True)
+    expires_at = models.DateTimeField()
+    used_at = models.DateTimeField(null=True, blank=True)
+
+    def is_valid(self) -> bool:
+        return self.used_at is None and self.expires_at > timezone.now()
+
+
+class PasswordResetToken(TimeStampedModel):
+    user = models.ForeignKey(User, on_delete=models.CASCADE, related_name="password_reset_tokens")
+    token_hash = models.CharField(max_length=64, unique=True)
+    expires_at = models.DateTimeField()
+    used_at = models.DateTimeField(null=True, blank=True)
+
+    def is_valid(self) -> bool:
+        return self.used_at is None and self.expires_at > timezone.now()
 
 
 class APIKey(TimeStampedModel):

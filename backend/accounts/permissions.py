@@ -1,22 +1,34 @@
 """Custom permissions for Accounts and global RBAC."""
 
 from rest_framework.permissions import BasePermission
-from django.utils import timezone
 
 
 class IsOrgAdmin(BasePermission):
     def has_permission(self, request, view):
-        return request.user and request.user.is_authenticated and request.user.role == 'ORG_ADMIN'
+        user = request.user
+        if not (user and user.is_authenticated and getattr(user, "email_verified", True)):
+            return False
+        return bool(user.is_superuser or user.role in ("ORG_ADMIN", "ADMIN"))
 
 
 class IsSecurityLead(BasePermission):
     def has_permission(self, request, view):
-        return request.user and request.user.is_authenticated and request.user.role in ['ORG_ADMIN', 'SECURITY_LEAD']
+        user = request.user
+        if not (user and user.is_authenticated and getattr(user, "email_verified", True)):
+            return False
+        return bool(
+            user.is_superuser
+            or user.role in ("ORG_ADMIN", "ADMIN", "SECURITY_LEAD", "SECURITY_ANALYST")
+        )
 
 
 class IsOrgMember(BasePermission):
     def has_permission(self, request, view):
-        return request.user and request.user.is_authenticated and request.user.organization is not None
+        return bool(
+            request.user
+            and request.user.is_authenticated
+            and request.user.organization is not None
+        )
 
     def has_object_permission(self, request, view, obj):
         if hasattr(obj, 'organization'):

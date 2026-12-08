@@ -1,34 +1,39 @@
-/** Custom hook providing authentication state, token refresh, and login actions. */
-
 import { useDispatch, useSelector } from 'react-redux';
-import { useNavigate } from 'react-router-dom';
-import { RootState, AppDispatch } from '../store';
-import { login, logout } from '../store/authSlice';
+import { AppDispatch, RootState } from '../store';
+import { clearError, login, logout, registerUser } from '../store/authSlice';
+import { LoginCredentials, RegisterPayload } from '../types/auth';
 
 export const useAuth = () => {
   const dispatch = useDispatch<AppDispatch>();
-  const navigate = useNavigate();
-  const { user, isAuthenticated, isLoading, error } = useSelector((state: RootState) => state.auth);
+  const { user, isAuthenticated, isInitialized, isLoading, error } = useSelector(
+    (state: RootState) => state.auth
+  );
 
-  const handleLogin = async (email: string, password: string) => {
-    const result = await dispatch(login({ email, password }));
-    if (login.fulfilled.match(result)) {
-      navigate('/dashboard');
-    }
-    return result;
+  const handleLogin = async (credentials: LoginCredentials) => {
+    return dispatch(login(credentials)).unwrap();
+  };
+
+  const handleRegister = async (payload: RegisterPayload) => {
+    return dispatch(registerUser(payload)).unwrap();
   };
 
   const handleLogout = () => {
     dispatch(logout());
-    navigate('/login');
+  };
+
+  const handleClearError = () => {
+    dispatch(clearError());
   };
 
   return {
     user,
     isAuthenticated,
+    isInitialized,
     isLoading,
     error,
     login: handleLogin,
+    register: handleRegister,
     logout: handleLogout,
+    clearError: handleClearError,
   };
 };

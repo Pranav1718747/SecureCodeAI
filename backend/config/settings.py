@@ -58,6 +58,7 @@ INSTALLED_APPS = [
     
     # Third-party apps
     'rest_framework',
+    'rest_framework_simplejwt.token_blacklist',
     'corsheaders',
     'django_filters',
     'drf_spectacular',
@@ -253,6 +254,10 @@ REST_FRAMEWORK = {
         'anon': '10/hour',
         'user': '1000/day',
         'scan': '5/minute',
+        'auth_login': '10/minute',
+        'auth_register': '10/hour',
+        'auth_password_reset': '5/hour',
+        'auth_verify_resend': '5/hour',
     },
     'EXCEPTION_HANDLER': 'core.exceptions.custom_exception_handler',
 }
@@ -262,8 +267,39 @@ SIMPLE_JWT = {
     'ACCESS_TOKEN_LIFETIME': timedelta(minutes=30),
     'REFRESH_TOKEN_LIFETIME': timedelta(days=7),
     'ROTATE_REFRESH_TOKENS': True,
+    'BLACKLIST_AFTER_ROTATION': True,
     'AUTH_HEADER_TYPES': ('Bearer',),
 }
+
+# --- Cookie, CSRF & Email Infrastructure ---
+CORS_ALLOW_CREDENTIALS = True
+SESSION_COOKIE_HTTPONLY = True
+SESSION_COOKIE_SAMESITE = 'Lax'
+SESSION_COOKIE_SECURE = not DEBUG
+CSRF_COOKIE_SECURE = not DEBUG
+CSRF_COOKIE_SAMESITE = 'Lax'
+
+EMAIL_HOST = os.environ.get("EMAIL_HOST", "").strip()
+EMAIL_PORT = int(os.environ.get("EMAIL_PORT", "587"))
+EMAIL_USE_TLS = os.environ.get("EMAIL_USE_TLS", "True").lower() == "true"
+EMAIL_HOST_USER = os.environ.get("EMAIL_HOST_USER", "").strip()
+EMAIL_HOST_PASSWORD = os.environ.get("EMAIL_HOST_PASSWORD", "")
+DEFAULT_FROM_EMAIL = os.environ.get("DEFAULT_FROM_EMAIL", "noreply@securecode-ai.com")
+EMAIL_CONFIGURED = bool(EMAIL_HOST and EMAIL_HOST_USER and EMAIL_HOST_PASSWORD)
+if EMAIL_CONFIGURED:
+    EMAIL_BACKEND = "django.core.mail.backends.smtp.EmailBackend"
+else:
+    EMAIL_BACKEND = "django.core.mail.backends.console.EmailBackend" if DEBUG else "django.core.mail.backends.dummy.EmailBackend"
+
+REQUIRE_EMAIL_VERIFICATION = os.environ.get(
+    "REQUIRE_EMAIL_VERIFICATION",
+    "True" if EMAIL_CONFIGURED else "False"
+).lower() == "true"
+
+FRONTEND_URL = os.environ.get(
+    "FRONTEND_URL",
+    "https://securecode-frontend.onrender.com" if not DEBUG else "http://localhost:3000"
+).rstrip("/")
 
 # --- CORS ---
 CORS_ALLOWED_ORIGINS = [
@@ -276,6 +312,7 @@ CORS_ALLOWED_ORIGINS = [
 ]
 if not DEBUG and not _COLLECTING_STATIC and not CORS_ALLOWED_ORIGINS:
     raise ImproperlyConfigured("CORS_ALLOWED_ORIGINS is required in production.")
+CSRF_TRUSTED_ORIGINS = [origin for origin in CORS_ALLOWED_ORIGINS if origin.startswith("http")]
 
 # --- Redis & Celery (Kept independent from Django LocMemCache throttling) ---
 REDIS_URL = os.environ.get("REDIS_URL", "redis://localhost:6379/0")
