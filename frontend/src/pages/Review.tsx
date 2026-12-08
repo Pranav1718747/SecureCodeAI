@@ -180,8 +180,13 @@ const WorkspaceLayout = ({ scanId }: { scanId: string }) => {
   const patch = selectedVuln ? patches[selectedVuln.id] : null;
   const prData = patch?.pr_preview_data || (patch?.status === 'PR_PREVIEW' && patch?.ai_response_json);
 
+  // Clear stale patch errors when switching vulnerabilities
+  useEffect(() => {
+    setGenerationError(null);
+  }, [selectedVuln?.id]);
+
   const handleGeneratePatch = async () => {
-    if (!selectedVuln) return;
+    if (!selectedVuln || isGeneratingPatch) return;
     setIsGeneratingPatch(true);
     setGenerationError(null);
     setActiveTab('patch');
@@ -202,7 +207,7 @@ const WorkspaceLayout = ({ scanId }: { scanId: string }) => {
   };
 
   const handleCreatePR = async () => {
-    if (!patch) return;
+    if (!patch || isCreatingPR) return;
     setIsCreatingPR(true);
     setGenerationError(null);
     try {
@@ -230,7 +235,7 @@ const WorkspaceLayout = ({ scanId }: { scanId: string }) => {
       <StickyActionBar
         scanId={scanId}
         repoId={repoId}
-        hasPatch={!!patch}
+        hasPatch={Boolean(patch && patch.status !== 'REJECTED' && !String(patch.id).startsWith('fallback-'))}
         isGeneratingPatch={isGeneratingPatch}
         onGeneratePatch={handleGeneratePatch}
       />

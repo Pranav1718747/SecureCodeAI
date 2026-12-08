@@ -317,12 +317,14 @@ const AIPatchTabContent = ({
               >
                 Back to Patch
               </button>
-              <button
-                onClick={onCreatePR}
-                className="px-4 py-2 text-xs font-bold text-[#070B16] bg-[#18E6A8] hover:bg-[#34D399] rounded-xl transition-colors"
-              >
-                Retry Request
-              </button>
+              {(!isObjectError || error?.retryable !== false) && (
+                <button
+                  onClick={onCreatePR}
+                  className="px-4 py-2 text-xs font-bold text-[#070B16] bg-[#18E6A8] hover:bg-[#34D399] rounded-xl transition-colors"
+                >
+                  Retry Request
+                </button>
+              )}
             </div>
           )}
         </div>

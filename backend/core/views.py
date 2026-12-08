@@ -344,27 +344,34 @@ class PatchViewSet(viewsets.ModelViewSet):
             logger.info("[PR] Returning preview")
             return Response(preview_data, status=status.HTTP_200_OK)
         except GitCommandError as e:
-            logger.error(f"[PR] Error in stage {e.stage}: {e.human_message}")
+            logger.error(f"[PR] Error in stage {e.stage} ({e.error_code}): {e.human_message}")
             return Response({
                 "success": False,
+                "error_code": e.error_code,
+                "message": e.human_message,
+                "operation": e.stage,
+                "retryable": e.retryable,
+                "details": {
+                    "exit_code": e.result.exit_code,
+                    "duration_ms": e.result.duration_ms,
+                    "stderr": e.result.stderr[:500] if e.result.stderr else "",
+                },
                 "stage": e.stage,
-                "command": e.result.command,
-                "stdout": e.result.stdout,
-                "stderr": e.result.stderr,
-                "exit_code": e.result.exit_code,
-                "duration_ms": e.result.duration_ms,
                 "category": e.category,
                 "reason": e.reason,
                 "human_message": e.human_message,
-                "possible_fixes": e.possible_fixes
-            }, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+                "possible_fixes": e.possible_fixes,
+            }, status=status.HTTP_422_UNPROCESSABLE_ENTITY if not e.retryable else status.HTTP_502_BAD_GATEWAY)
         except Exception as e:
             logger.error(f"[PR] Unknown error: {str(e)}")
             return Response({
                 "success": False,
+                "error_code": "INTERNAL_ERROR",
+                "message": "An unexpected server error occurred.",
+                "operation": "create_pr_preview",
+                "retryable": True,
                 "stage": "unknown",
-                "error": str(e),
-                "human_message": "An unexpected server error occurred."
+                "human_message": "An unexpected server error occurred.",
             }, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
     @action(detail=False, methods=['post'])

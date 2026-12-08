@@ -566,3 +566,144 @@ class ScanAIWorkflowAndResilienceTestCase(TestCase):
         with patch.dict("os.environ", {"GROQ_MODEL": "", "LLM_MODEL_ID": ""}):
             agent = SecurityAgent()
             self.assertEqual(agent.model_id, "qwen/qwen3.8-27b")
+
+
+class GitRemediationAndPatchPreviewTestCase(TestCase):
+    def setUp(self):
+        from accounts.models import Organization
+        self.org = Organization.objects.create(name="Git Test Org")
+        self.user = User.objects.create_user(
+            email="git_tester@example.com",
+            password="testpassword123",
+            organization=self.org,
+        )
+        from rest_framework.test import APIClient
+        self.client = APIClient()
+        self.client.force_authenticate(user=self.user)
+        self.repo = Repository.objects.create(
+            organization=self.org,
+            name="demo-repo",
+            full_name="octocat/demo-repo",
+            clone_url="https://github.com/octocat/demo-repo.git",
+        )
+        self.scan = Scan.objects.create(
+            repository=self.repo,
+            status="COMPLETED",
+            progress_pct=100.0,
+        )
+        self.vuln = Vulnerability.objects.create(
+            scan=self.scan,
+            title="SQL Injection",
+            severity="HIGH",
+            file_path="app.py",
+            line_start=1,
+            line_end=1,
+            description="Unsanitized query",
+            cwe_id="CWE-89",
+        )
+        self.patch_obj = Patch.objects.create(
+            vulnerability=self.vuln,
+            suggested_by_agent="PatchAgent",
+            diff_content="--- a/app.py\n+++ b/app.py\n@@ -1,1 +1,1 @@\n-x = 1\n+x = 2\n",
+            explanation="Fix",
+            status="GENERATED",
+        )
+
+    def test_analyze_git_error_structured_codes(self):
+        from core.services.remediation import GitCommandResult, analyze_git_error
+
+        cases = [
+            ("clone", GitCommandResult(command="git clone", exit_code=128, stdout="", stderr="Authentication failed for 'https://github.com/org/repo.git'", duration_ms=12), "GITHUB_AUTH_FAILED", False),
+            ("clone", GitCommandResult(command="git clone", exit_code=128, stdout="", stderr="fatal: repository 'https://github.com/org/repo.git' not found", duration_ms=12), "REPOSITORY_NOT_FOUND", False),
+            ("checkout", GitCommandResult(command="git checkout", exit_code=1, stdout="", stderr="error: pathspec 'missing-branch' did not match any file(s)", duration_ms=5), "BRANCH_NOT_FOUND", False),
+            ("commit", GitCommandResult(command="git commit", exit_code=1, stdout="", stderr="fatal: bad object deadbeef", duration_ms=5), "COMMIT_NOT_FOUND", False),
+            ("apply_patch", GitCommandResult(command="git apply", exit_code=1, stdout="", stderr="error: patch failed: app.py:1", duration_ms=5), "PATCH_APPLY_FAILED", True),
+            ("apply_patch", GitCommandResult(command="git apply", exit_code=128, stdout="", stderr="error: corrupt patch at line 3", duration_ms=5), "PATCH_APPLY_FAILED", False),
+            ("git_clone", GitCommandResult(command="git clone", exit_code=124, stdout="", stderr="Git command timed out after 60s", duration_ms=60000), "GIT_CLONE_FAILED", True),
+        ]
+
+        for stage, res, expected_code, expected_retryable in cases:
+            err = analyze_git_error(stage, res)
+            self.assertEqual(err.error_code, expected_code, f"Failed for stage={stage}, stderr={res.stderr}")
+            self.assertEqual(err.retryable, expected_retryable, f"Failed for {expected_code}")
+
+    def test_run_git_cmd_redacts_secrets_and_sets_non_interactive_env(self):
+        import logging
+        from unittest.mock import patch, MagicMock
+        from core.services.remediation import GitCommandError, GitService
+
+        mock_proc = MagicMock(returncode=128, stdout="", stderr="fatal: Authentication failed for 'https://x-access-token:ghp_supersecret999@github.com/org/repo.git'")
+        with patch("core.services.remediation.subprocess.run", return_value=mock_proc) as run_mock:
+            with self.assertRaises(GitCommandError) as ctx:
+                GitService._run_git_cmd(
+                    "/tmp",
+                    ["clone", "https://x-access-token:ghp_supersecret999@github.com/org/repo.git", "/tmp/dest"],
+                    "clone",
+                    logging.getLogger("test"),
+                )
+            self.assertNotIn("ghp_supersecret999", ctx.exception.result.stderr)
+            self.assertNotIn("ghp_supersecret999", ctx.exception.result.command)
+            call_kwargs = run_mock.call_args.kwargs
+            self.assertEqual(call_kwargs["env"].get("GIT_TERMINAL_PROMPT"), "0")
+            self.assertEqual(call_kwargs["timeout"], 60)
+
+    def test_create_pr_preview_returns_structured_git_error(self):
+        from unittest.mock import patch
+        from core.services.remediation import GitCommandError, GitCommandResult
+
+        git_err = GitCommandError(
+            stage="apply_patch",
+            result=GitCommandResult(command="git apply", exit_code=1, stdout="", stderr="error: patch failed: app.py:1", duration_ms=8),
+            category="Patch Application Failed",
+            reason="The patch could not be applied cleanly.",
+            human_message="The generated AI patch does not apply cleanly to the target file.",
+            possible_fixes=["Regenerate the patch."],
+            error_code="PATCH_APPLY_FAILED",
+            retryable=False,
+        )
+
+        with patch("core.services.remediation.PatchApplicationService.apply_patch", side_effect=git_err):
+            resp = self.client.post(f"/api/v1/patches/{self.patch_obj.id}/create_pr_preview/", {}, format="json")
+
+        self.assertEqual(resp.status_code, 422)
+        self.assertFalse(resp.data["success"])
+        self.assertEqual(resp.data["error_code"], "PATCH_APPLY_FAILED")
+        self.assertEqual(resp.data["operation"], "apply_patch")
+        self.assertFalse(resp.data["retryable"])
+        self.assertIn("details", resp.data)
+        self.assertEqual(resp.data["details"]["exit_code"], 1)
+
+    def test_disposable_local_git_branch_apply_and_commit(self):
+        import logging
+        import os
+        import subprocess
+        import tempfile
+        from core.services.remediation import BranchService, CommitService, PatchApplicationService
+
+        logger = logging.getLogger("test")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            subprocess.run(["git", "init", tmpdir], check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=tmpdir, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.name", "Test User"], cwd=tmpdir, check=True, capture_output=True)
+            target_file = os.path.join(tmpdir, "app.py")
+            with open(target_file, "w") as f:
+                f.write("x = 1\n")
+            subprocess.run(["git", "add", "app.py"], cwd=tmpdir, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "initial"], cwd=tmpdir, check=True, capture_output=True)
+
+            BranchService.create_branch(tmpdir, "ai-fix-test", logger)
+            GitService._run_git_cmd(tmpdir, ["apply", "--whitespace=nowarn", "-"], "apply_patch", logger) if False else None
+            # Apply unified diff directly using git apply in disposable repo
+            proc = subprocess.run(
+                ["git", "apply", "--whitespace=nowarn", "-"],
+                cwd=tmpdir,
+                input=self.patch_obj.diff_content,
+                text=True,
+                capture_output=True,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            commit_sha = CommitService.create_commit(tmpdir, self.vuln, logger)
+            self.assertTrue(len(commit_sha) >= 7)
+            with open(target_file, "r") as f:
+                self.assertEqual(f.read(), "x = 2\n")

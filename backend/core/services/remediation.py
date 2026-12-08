@@ -3,11 +3,13 @@
 import os
 import shutil
 import subprocess
+import tempfile
 import time
 import logging
 from dataclasses import dataclass
 from typing import List, Dict, Optional, Tuple
 import requests
+from ai.utils.redaction import redact_secrets
 from core.models import Patch, Vulnerability
 
 
@@ -39,80 +41,104 @@ class GitCommandResult:
 
 
 class GitCommandError(Exception):
-    def __init__(self, stage: str, result: GitCommandResult, category: str, reason: str, human_message: str, possible_fixes: List[str]):
+    def __init__(
+        self,
+        stage: str,
+        result: GitCommandResult,
+        category: str,
+        reason: str,
+        human_message: str,
+        possible_fixes: List[str],
+        error_code: str = "GIT_OPERATION_FAILED",
+        retryable: bool = True,
+    ):
         self.stage = stage
         self.result = result
         self.category = category
         self.reason = reason
         self.human_message = human_message
         self.possible_fixes = possible_fixes
+        self.error_code = error_code
+        self.retryable = retryable
         super().__init__(self.human_message)
 
 
 def analyze_git_error(stage: str, result: GitCommandResult) -> GitCommandError:
-    stderr_lower = result.stderr.lower()
-    command_str = result.command
+    stderr_lower = (result.stderr or "").lower()
+    command_str = redact_secrets(result.command or "")
 
-    category = "Unknown Error"
-    reason = "An unknown Git error occurred."
-    human_message = "Git operation failed unexpectedly."
+    category = "Git Operation Failed"
+    reason = redact_secrets(result.stderr)[:250] or "Git command failed."
+    human_message = f"Git {stage} failed: {reason}"
     possible_fixes = ["Check logs for details.", "Verify repository access."]
+    error_code = {
+        "git_clone": "GIT_CLONE_FAILED",
+        "git_checkout": "GIT_CHECKOUT_FAILED",
+        "git_diff": "GIT_DIFF_FAILED",
+        "apply_patch": "PATCH_APPLY_FAILED",
+    }.get(stage, "GIT_OPERATION_FAILED")
+    retryable = True
 
-    if "permission denied" in stderr_lower or "authentication failed" in stderr_lower or "could not read username" in stderr_lower:
+    if "permission denied" in stderr_lower or "authentication failed" in stderr_lower or "could not read username" in stderr_lower or "403" in stderr_lower:
         category = "Authentication Failed"
+        error_code = "GITHUB_AUTH_FAILED"
+        retryable = False
         if "publickey" in stderr_lower:
             reason = "SSH Permission denied (publickey)."
-            human_message = "GitHub rejected the push because your SSH key is not authorized or ssh-agent is not running."
-            possible_fixes = ["Ensure ssh-agent is running.", "Add your SSH key to ssh-agent.", "Verify SSH key is added to your GitHub account."]
-        elif "https://" in command_str or "https://" in stderr_lower:
-            reason = "HTTPS Authentication failed."
-            human_message = "GitHub rejected the push due to invalid or missing credentials."
-            if "could not read username" in stderr_lower:
-                reason = "GitHub Personal Access Token is missing."
-                human_message = "GitHub requires authentication but no token was provided."
-            possible_fixes = ["Configure GITHUB_TOKEN environment variable.", "Verify GITHUB_TOKEN is not expired.", "Verify token has 'repo' scope."]
+            human_message = "GitHub rejected the operation because your SSH key is not authorized."
+            possible_fixes = ["Configure HTTPS with GITHUB_TOKEN or authorize your SSH key."]
         else:
-            reason = "Permission denied."
-            human_message = "GitHub rejected the push."
-            possible_fixes = ["Check GitHub PAT", "Verify repository permissions"]
+            reason = "GitHub authentication failed or token lacks repository permissions."
+            human_message = "GitHub rejected authentication. Verify GITHUB_TOKEN is valid and has repo permissions."
+            possible_fixes = ["Configure GITHUB_TOKEN environment variable.", "Verify token has 'repo' scope."]
 
-    elif "not found" in stderr_lower and "repository" in stderr_lower:
-        category = "Repository Errors"
-        reason = "Repository not found."
-        human_message = "The specified repository could not be found on GitHub."
-        possible_fixes = ["Verify the repository name is correct.", "Verify you have access to the repository."]
-    elif "no such remote" in stderr_lower or "does not appear to be a git repository" in stderr_lower:
-        category = "Repository Errors"
-        reason = "Invalid remote or not a git repository."
-        human_message = "The remote repository configuration is invalid."
-        possible_fixes = ["Verify remote URL.", "Ensure 'origin' exists."]
+    elif "not found" in stderr_lower and ("repository" in stderr_lower or "404" in stderr_lower):
+        category = "Repository Not Found"
+        error_code = "REPOSITORY_NOT_FOUND"
+        retryable = False
+        reason = "Repository not found on GitHub."
+        human_message = "The specified repository could not be found or is inaccessible."
+        possible_fixes = ["Verify repository full_name and GITHUB_TOKEN access."]
 
-    elif "detached head" in stderr_lower:
-        category = "Git State Errors"
-        reason = "Detached HEAD state."
-        human_message = "Cannot commit or push while in a detached HEAD state."
-        possible_fixes = ["Checkout a valid branch before pushing."]
-    elif "already exists" in stderr_lower and "branch" in stderr_lower:
-        category = "Git State Errors"
-        reason = "Branch already exists."
-        human_message = "The remediation branch already exists locally or on the remote."
-        possible_fixes = ["Delete the existing branch.", "Use a unique branch name."]
-    elif "merge conflict" in stderr_lower or "conflict" in stderr_lower:
-        category = "Git State Errors"
-        reason = "Merge conflict detected."
-        human_message = "The patch conflicts with existing code."
-        possible_fixes = ["Manually resolve conflicts.", "Regenerate patch on latest master."]
+    elif ("pathspec" in stderr_lower and "did not match" in stderr_lower) or ("remote branch" in stderr_lower and "not found" in stderr_lower):
+        category = "Branch Not Found"
+        error_code = "BRANCH_NOT_FOUND"
+        retryable = False
+        reason = "Target branch does not exist."
+        human_message = "The configured repository branch could not be found."
+        possible_fixes = ["Verify the repository default branch exists."]
+
+    elif "bad object" in stderr_lower or "unknown revision" in stderr_lower:
+        category = "Commit Not Found"
+        error_code = "COMMIT_NOT_FOUND"
+        retryable = False
+        reason = "Target commit SHA not found."
+        human_message = "The target commit could not be found in the repository."
+        possible_fixes = ["Trigger a fresh scan on the latest commit."]
+
+    elif "patch does not apply" in stderr_lower or "corrupt patch" in stderr_lower or "merge conflict" in stderr_lower or "conflict" in stderr_lower:
+        category = "Patch Apply Failed"
+        error_code = "PATCH_APPLY_FAILED"
+        retryable = False
+        reason = "Patch does not cleanly apply to target file."
+        human_message = "The generated patch conflicts with the current repository file."
+        possible_fixes = ["Regenerate the patch against the latest branch."]
+
     elif "nothing to commit" in stderr_lower:
-        category = "Git State Errors"
-        reason = "Nothing to commit."
-        human_message = "No changes were detected after applying the patch."
-        possible_fixes = ["Verify the patch actually modifies the file.", "Ensure the file wasn't already fixed."]
+        category = "Nothing To Commit"
+        error_code = "PATCH_INVALID"
+        retryable = False
+        reason = "No changes detected after applying patch."
+        human_message = "No file modifications were produced by the patch."
+        possible_fixes = ["Verify the patch modifies the vulnerable code."]
 
     elif "could not resolve host" in stderr_lower or "timed out" in stderr_lower:
-        category = "Network Errors"
-        reason = "Network or DNS failure."
-        human_message = "Failed to connect to GitHub due to a network issue."
-        possible_fixes = ["Check internet connection.", "Verify DNS resolution for github.com.", "Check proxy settings."]
+        category = "Network Error"
+        error_code = "GIT_CLONE_FAILED" if stage == "git_clone" else "GIT_OPERATION_FAILED"
+        retryable = True
+        reason = "Network or DNS timeout contacting GitHub."
+        human_message = "Failed to connect to GitHub due to a network timeout."
+        possible_fixes = ["Retry the request.", "Verify outbound network connectivity."]
     
     elif "fetch first" in stderr_lower or "non-fast-forward" in stderr_lower:
         category = "Git State Errors"
@@ -126,59 +152,59 @@ def analyze_git_error(stage: str, result: GitCommandResult) -> GitCommandError:
         category=category,
         reason=reason,
         human_message=human_message,
-        possible_fixes=possible_fixes
+        possible_fixes=possible_fixes,
+        error_code=error_code,
+        retryable=retryable,
     )
 
 
 class GitService:
     @staticmethod
-    def _run_git_cmd(workspace_path: str, cmd: List[str], stage: str, logger: logging.Logger) -> GitCommandResult:
+    def _run_git_cmd(workspace_path: str, cmd: List[str], stage: str, logger: logging.Logger, timeout: int = 60) -> GitCommandResult:
         start_time = time.time()
         full_cmd = ['git'] + cmd
-        cmd_str = " ".join(full_cmd)
-        
-        logger.info(f"[{stage}] Executing: {cmd_str}")
-        
+        safe_cmd_str = redact_secrets(" ".join(full_cmd))
+
+        logger.info(f"[{stage}] Executing: {safe_cmd_str}")
+        git_env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+
         try:
             result = subprocess.run(
                 full_cmd,
                 cwd=workspace_path,
                 capture_output=True,
-                text=True
+                text=True,
+                timeout=timeout,
+                env=git_env,
             )
             duration_ms = int((time.time() - start_time) * 1000)
-            
+
             command_result = GitCommandResult(
-                command=cmd_str,
-                stdout=result.stdout.strip(),
-                stderr=result.stderr.strip(),
+                command=safe_cmd_str,
+                stdout=redact_secrets(result.stdout.strip()),
+                stderr=redact_secrets(result.stderr.strip()),
                 exit_code=result.returncode,
                 duration_ms=duration_ms
             )
-            
+
             logger.debug(f"[{stage}] Exit Code: {result.returncode} in {duration_ms}ms")
-            if command_result.stdout:
-                logger.debug(f"[{stage}] stdout:\n{command_result.stdout}")
-            if command_result.stderr:
-                logger.debug(f"[{stage}] stderr:\n{command_result.stderr}")
-                
             if result.returncode != 0:
-                logger.error(f"[{stage}] Command failed.")
+                logger.error(f"[{stage}] Command failed (exit {result.returncode}): {command_result.stderr[:250]}")
                 raise analyze_git_error(stage, command_result)
-                
+
             return command_result
-            
+
         except subprocess.TimeoutExpired as e:
             duration_ms = int((time.time() - start_time) * 1000)
-            failed_result = GitCommandResult(cmd_str, "", str(e), 124, duration_ms)
+            failed_result = GitCommandResult(safe_cmd_str, "", f"Git command timed out after {timeout}s", 124, duration_ms)
             logger.error(f"[{stage}] Command timed out.")
             raise analyze_git_error(stage, failed_result)
         except Exception as e:
             if isinstance(e, GitCommandError):
                 raise e
             duration_ms = int((time.time() - start_time) * 1000)
-            failed_result = GitCommandResult(cmd_str, "", str(e), -1, duration_ms)
-            logger.error(f"[{stage}] Command exception: {str(e)}")
+            failed_result = GitCommandResult(safe_cmd_str, "", redact_secrets(str(e)), -1, duration_ms)
+            logger.error(f"[{stage}] Command exception: {failed_result.stderr}")
             raise analyze_git_error(stage, failed_result)
 
     @classmethod
