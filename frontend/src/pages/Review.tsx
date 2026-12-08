@@ -2,14 +2,15 @@ import { useEffect, useState } from 'react';
 import { useParams } from 'react-router-dom';
 import { useDispatch, useSelector } from 'react-redux';
 import { AppDispatch, RootState } from '../store';
-import { fetchScanDetail, fetchVulnerabilities } from '../store/scanSlice';
-import { scanService } from '../services/scanService';
+import { fetchScanDetail, fetchVulnerabilities, setActiveScanId } from '../store/scanSlice';
 import { patchService } from '../services/patchService';
 import { Vulnerability, Patch } from '../types/scan';
 import { Loader2, AlertCircle } from 'lucide-react';
 import { LiveScanProvider } from '../contexts/LiveScanContext';
 import { LiveScanDashboard } from './LiveScanDashboard';
 import { redactSecrets } from '../utils/redact';
+import { isActiveScanStatus, resolveScanViewMode } from '../utils/scanStateMachine';
+import { logScanDiagnostic } from '../utils/scanDiagnostics';
 
 // Workspace Components
 import { VulnerabilityExplorer } from '../components/workspace/VulnerabilityExplorer';
@@ -26,24 +27,52 @@ export const ReviewPage = () => {
   const dispatch = useDispatch<AppDispatch>();
 
   const scan = useSelector((state: RootState) => state.scans.activeScan);
+  const vulnerabilitiesScanId = useSelector(
+    (state: RootState) => state.scans.vulnerabilitiesScanId
+  );
   const [isLoading, setIsLoading] = useState(true);
 
   useEffect(() => {
-    if (scanId) {
-      if (scan && scan.id === scanId) {
-        setIsLoading(false);
-      } else {
-        setIsLoading(true);
-      }
+    if (!scanId) return;
+    let cancelled = false;
 
-      Promise.all([
-        dispatch(fetchScanDetail(scanId)),
-        dispatch(fetchVulnerabilities(scanId)),
-      ]).finally(() => setIsLoading(false));
+    dispatch(setActiveScanId(scanId));
+    if (scan && scan.id === scanId) {
+      setIsLoading(false);
+    } else {
+      setIsLoading(true);
     }
+
+    Promise.all([
+      dispatch(fetchScanDetail(scanId)),
+      dispatch(fetchVulnerabilities(scanId)),
+    ]).finally(() => {
+      if (!cancelled) setIsLoading(false);
+    });
+
+    return () => {
+      cancelled = true;
+    };
   }, [scanId, dispatch]);
 
-  if (isLoading && !scan) {
+  const viewMode = resolveScanViewMode(scan, scanId, vulnerabilitiesScanId);
+
+  useEffect(() => {
+    if (!scanId || !scan || scan.id !== scanId) return;
+    logScanDiagnostic('review.view_mode_resolved', {
+      scan_id: scanId,
+      previous_status: scan.status,
+      incoming_status: scan.status,
+      navigation_decision: viewMode,
+    });
+  }, [scanId, scan?.status, viewMode]);
+
+  if (
+    isLoading &&
+    (!scan ||
+      scan.id !== scanId ||
+      (!isActiveScanStatus(scan.status) && vulnerabilitiesScanId !== scanId))
+  ) {
     return (
       <div className="flex justify-center h-screen items-center bg-[#070B16] font-sans">
         <div className="flex flex-col items-center gap-4 text-center">
@@ -59,7 +88,7 @@ export const ReviewPage = () => {
     );
   }
 
-  if (!scan) {
+  if (!scan || scan.id !== scanId) {
     return (
       <div className="flex justify-center h-screen items-center bg-[#070B16] font-sans">
         <div className="flex items-center gap-3 text-[#F05B68] bg-[#F05B68]/10 px-5 py-4 rounded-2xl border border-[#F05B68]/20 font-mono text-xs shadow-lg">
@@ -70,9 +99,7 @@ export const ReviewPage = () => {
     );
   }
 
-  const isLive = scan.status === 'IN_PROGRESS' || scan.status === 'QUEUED';
-
-  if (isLive && scanId) {
+  if (viewMode === 'live' && scanId) {
     return (
       <LiveScanProvider scanId={scanId}>
         <LiveScanDashboard />
@@ -80,12 +107,16 @@ export const ReviewPage = () => {
     );
   }
 
-  return <WorkspaceLayout scanId={scanId!} />;
+  return <WorkspaceLayout scanId={scanId} />;
 };
 
 const WorkspaceLayout = ({ scanId }: { scanId: string }) => {
+  const dispatch = useDispatch<AppDispatch>();
   const scan = useSelector((state: RootState) => state.scans.activeScan);
   const vulnerabilities = useSelector((state: RootState) => state.scans.vulnerabilities);
+  const vulnerabilitiesScanId = useSelector(
+    (state: RootState) => state.scans.vulnerabilitiesScanId
+  );
 
   const [selectedVuln, setSelectedVuln] = useState<Vulnerability | null>(null);
   const [patches, setPatches] = useState<Record<string, Patch>>({});
@@ -97,27 +128,51 @@ const WorkspaceLayout = ({ scanId }: { scanId: string }) => {
   // PR generation state
   const [isCreatingPR, setIsCreatingPR] = useState(false);
 
+  // Reset selected vulnerability and patches cleanly when switching scans
   useEffect(() => {
-    if (
-      scan?.status === 'COMPLETED' ||
-      scan?.status === 'PARTIAL_SUCCESS' ||
-      scan?.status === 'FAILED' ||
-      scan?.status === 'CANCELLED'
-    ) {
-      scanService.getVulnerabilities(scanId).then((vulnsData) => {
-        if (vulnsData.results.length > 0) {
-          setSelectedVuln((prev) => prev || vulnsData.results[0]);
-          patchService.getPatches().then((patchesData) => {
-            const patchesMap: Record<string, Patch> = {};
-            patchesData.results.forEach((p) => {
-              patchesMap[p.vulnerability] = p;
-            });
-            setPatches(patchesMap);
-          });
+    setSelectedVuln(null);
+    setPatches({});
+    setActiveTab('code');
+    setGenerationError(null);
+  }, [scanId]);
+
+  useEffect(() => {
+    if (vulnerabilitiesScanId === scanId && vulnerabilities.length > 0) {
+      setSelectedVuln((prev) => {
+        if (prev && vulnerabilities.some((v) => v.id === prev.id)) {
+          return prev;
         }
+        return vulnerabilities[0];
       });
     }
-  }, [scanId, scan?.status]);
+  }, [scanId, vulnerabilitiesScanId, vulnerabilities]);
+
+  useEffect(() => {
+    let cancelled = false;
+    if (
+      scan &&
+      scan.id === scanId &&
+      (scan.status === 'COMPLETED' ||
+        scan.status === 'PARTIAL_SUCCESS' ||
+        scan.status === 'FAILED' ||
+        scan.status === 'CANCELLED')
+    ) {
+      if (vulnerabilitiesScanId !== scanId) {
+        dispatch(fetchVulnerabilities(scanId));
+      }
+      patchService.getPatches().then((patchesData) => {
+        if (cancelled) return;
+        const patchesMap: Record<string, Patch> = {};
+        patchesData.results.forEach((p) => {
+          patchesMap[p.vulnerability] = p;
+        });
+        setPatches(patchesMap);
+      }).catch(() => {});
+    }
+    return () => {
+      cancelled = true;
+    };
+  }, [scanId, scan?.status, vulnerabilitiesScanId, dispatch]);
 
   if (!scan) return null;
 

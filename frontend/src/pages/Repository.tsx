@@ -1,5 +1,8 @@
 import React, { useEffect, useState, useMemo } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
+import { useDispatch } from 'react-redux';
+import { AppDispatch } from '../store';
+import { setActiveScan } from '../store/scanSlice';
 import { repositoryService } from '../services/repositoryService';
 import { scanService } from '../services/scanService';
 import { Repository } from '../types/repository';
@@ -29,6 +32,7 @@ import { UndoToast } from '../components/repository/UndoToast';
 export const RepositoryPage: React.FC = () => {
   const { id } = useParams<{ id: string }>();
   const navigate = useNavigate();
+  const dispatch = useDispatch<AppDispatch>();
 
   // Primary State
   const [repo, setRepo] = useState<Repository | null>(null);
@@ -89,25 +93,43 @@ export const RepositoryPage: React.FC = () => {
     }
   }, [id]);
 
-  useEffect(() => {
-    let intervalId: ReturnType<typeof setInterval>;
-    const hasActiveScans = scans.some((s) => s.status === 'IN_PROGRESS' || s.status === 'QUEUED');
+  const hasActiveScans = useMemo(
+    () => scans.some((s) => s.status === 'IN_PROGRESS' || s.status === 'QUEUED'),
+    [scans]
+  );
 
-    if (id && hasActiveScans) {
-      intervalId = setInterval(() => {
-        scanService
-          .getScans(id)
-          .then((scansData) => {
-            setScans(scansData.results);
-          })
-          .catch((err) => console.error('Failed to poll scans', err));
-      }, 3000);
-    }
+  useEffect(() => {
+    if (!id || !hasActiveScans) return;
+
+    let cancelled = false;
+    let inFlight = false;
+    let controller: AbortController | null = null;
+
+    const intervalId = setInterval(async () => {
+      if (cancelled || inFlight) return;
+      inFlight = true;
+      controller = new AbortController();
+      try {
+        const scansData = await scanService.getScans(id, controller.signal);
+        if (!cancelled) {
+          setScans(scansData.results);
+        }
+      } catch (err: unknown) {
+        const isAbort = (err as { name?: string })?.name === 'CanceledError' || (err as { name?: string })?.name === 'AbortError';
+        if (!isAbort && !cancelled) {
+          console.error('Failed to poll scans', err);
+        }
+      } finally {
+        inFlight = false;
+      }
+    }, 3000);
 
     return () => {
-      if (intervalId) clearInterval(intervalId);
+      cancelled = true;
+      controller?.abort();
+      clearInterval(intervalId);
     };
-  }, [id, scans]);
+  }, [id, hasActiveScans]);
 
   // Keyboard Shortcuts Handler (Cmd+A, Del, Esc)
   useEffect(() => {
@@ -182,6 +204,7 @@ export const RepositoryPage: React.FC = () => {
       if (!id) return;
       setIsScanning(true);
       const newScan = await scanService.triggerScan(id);
+      dispatch(setActiveScan(newScan));
       addActivity(`Triggered new security scan #${newScan.id.split('-')[0]}`, Play, 'text-blue-400', 'bg-blue-500/10 border-blue-500/20');
       navigate(`/review/${newScan.id}`);
     } catch (err: any) {
