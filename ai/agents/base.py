@@ -211,6 +211,13 @@ class BaseAgent(ABC):
                 schema_str = json.dumps(schema_dict, indent=2)
                 enriched_prompt = f"{prompt}\n\nYou MUST return a valid JSON object matching this JSON Schema exactly:\n{schema_str}"
 
+                log.info(
+                    "llm_provider.request_initiated",
+                    attempt=attempt,
+                    provider="groq",
+                    prompt_chars=len(enriched_prompt),
+                    timeout_seconds=self.timeout,
+                )
                 response = self.client.chat.completions.create(
                     model=self.model_id,
                     messages=[
@@ -221,12 +228,23 @@ class BaseAgent(ABC):
                     response_format={"type": "json_object"},
                     timeout=self.timeout,
                 )
+                log.info(
+                    "llm_provider.response_received",
+                    attempt=attempt,
+                    provider="groq",
+                    latency_ms=round((time.monotonic() - attempt_start) * 1000),
+                )
 
                 completion_text = response.choices[0].message.content
                 if not completion_text:
                     raise ValueError("Empty completion returned by LLM.")
                 parsed_result = self._parse_response(
                     completion_text, response_schema
+                )
+                log.info(
+                    "llm_provider.response_parsed",
+                    attempt=attempt,
+                    schema=response_schema.__name__,
                 )
 
                 usage = getattr(response, 'usage', None)

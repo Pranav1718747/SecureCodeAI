@@ -220,22 +220,12 @@ class StreamAgent:
         )
         
         t_start = time.time()
-        
-        import threading
-        
-        def emit_smooth_progress():
-            """Emit progress updates one by one to keep the UI smooth during the LLM call."""
-            for i, file_path in enumerate(batch_files):
-                current_processed = processed_files + i + 1
-                if state.scan_id:
-                    self._stream_progress(state.scan_id, file_path, current_processed, state.total_files)
-                # Sleep slightly to spread out updates over the typical 2-4s LLM window
-                time.sleep(0.4)
-                
-        progress_thread = threading.Thread(target=emit_smooth_progress, daemon=True)
-        progress_thread.start()
         all_errors = list(state.errors)
         skip_remaining_llm = any(e.error_code in ("MISSING_API_KEY", "INVALID_API_KEY") for e in all_errors)
+
+        # Emit pre-batch progress directly on main worker thread (avoids multi-thread RedisChannelLayer churn)
+        if state.scan_id and batch_files:
+            self._stream_progress(state.scan_id, batch_files[0], processed_files + 1, state.total_files)
 
         try:
             # 1. Read all files in this batch
@@ -285,9 +275,6 @@ class StreamAgent:
             
             new_processed = processed_files + len(batch_files)
             
-            # Wait briefly for smooth progress emission to avoid blocking indefinitely
-            progress_thread.join(timeout=3.0)
-            
             # 4. Bulk DB insert + single WS event (or progress sync for clean batches)
             if batch_findings and state.scan_id:
                 self._bulk_save_and_stream(
@@ -310,7 +297,6 @@ class StreamAgent:
             safe_err = redact_secrets(str(e))
             logger.error("stream_agent.run.batch_failed", error=safe_err)
             all_errors.append(AgentError(agent_name="StreamAgent", error_code="BATCH_FAILED", message=safe_err))
-            progress_thread.join(timeout=1.0)
             new_processed = processed_files + len(batch_files)
             
         return {

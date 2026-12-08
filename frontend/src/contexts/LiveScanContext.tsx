@@ -143,7 +143,9 @@ export const LiveScanProvider = ({ scanId, children }: { scanId: string, childre
       }
       
       if (payload.status === 'COMPLETED' || payload.status === 'FAILED') {
-        setStage('Cleaning Up');
+        if (payload.status === 'COMPLETED') {
+          setStage('Cleaning Up');
+        }
         dispatch(updateActiveScan({
           status: payload.status,
           ...(payload.error_message ? { error_message: payload.error_message } : {}),
@@ -164,7 +166,9 @@ export const LiveScanProvider = ({ scanId, children }: { scanId: string, childre
       try {
         const latest = await scanService.getScan(scanId);
         if (latest.status === 'COMPLETED' || latest.status === 'FAILED') {
-          setStage('Cleaning Up');
+          if (latest.status === 'COMPLETED') {
+            setStage('Cleaning Up');
+          }
           if (latest.error_message) {
             setLocalError(latest.error_message);
           }
@@ -172,6 +176,17 @@ export const LiveScanProvider = ({ scanId, children }: { scanId: string, childre
           dispatch(fetchVulnerabilities(scanId));
           clearInterval(pollInterval);
           return;
+        }
+
+        if (latest.status !== scan?.status || latest.total_vulnerabilities !== scan?.total_vulnerabilities) {
+          dispatch(updateActiveScan(latest));
+          if (latest.status === 'IN_PROGRESS' && stage === 'Queued') {
+            setStage('AI Analysis');
+            setCurrentScanner('AI Analysis');
+          }
+          if (latest.total_vulnerabilities > vulnerabilities.length) {
+            dispatch(fetchVulnerabilities(scanId));
+          }
         }
 
         // If Celery worker hasn't picked up a QUEUED scan after 20s, surface notice without freezing

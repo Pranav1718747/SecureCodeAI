@@ -3,6 +3,7 @@
 import csv
 import io
 import logging
+import structlog
 from datetime import timedelta
 from celery import shared_task
 from celery.exceptions import SoftTimeLimitExceeded
@@ -18,8 +19,9 @@ from core.services.training import TrainingPipelineService
 from core.services.evaluation import EvaluationService
 from ai.agents.orchestrator import ScanOrchestrator
 from ai.security.agent import SecurityAgent
+from ai.utils.redaction import redact_secrets
 
-logger = logging.getLogger(__name__)
+logger = structlog.get_logger(__name__)
 
 
 # ---------------------------------------------------------------------------
@@ -29,6 +31,9 @@ logger = logging.getLogger(__name__)
 @shared_task(bind=True, soft_time_limit=240, time_limit=300)
 def execute_langgraph_scan(self, scan_id):
     """Orchestrates end-to-end repository security scanning and AI analysis."""
+    task_id = getattr(self.request, "id", None)
+    logger.info("ai_task.started", scan_id=str(scan_id), task_id=task_id)
+
     vcs = GitProvider()
     notifier = WebSocketNotifier()
     scanner = FileScannerService()
@@ -37,14 +42,22 @@ def execute_langgraph_scan(self, scan_id):
     service = ScanOrchestrationService(vcs, notifier, scanner, ai_orchestrator)
     try:
         service.execute_scan(scan_id)
+        scan = Scan.objects.filter(id=scan_id).first()
+        if scan and scan.status == 'FAILED':
+            logger.error("ai_task.failed", scan_id=str(scan_id), task_id=task_id, error=redact_secrets(scan.error_message))
+        else:
+            logger.info("ai_task.completed", scan_id=str(scan_id), task_id=task_id, status=scan.status if scan else "UNKNOWN")
     except SoftTimeLimitExceeded:
-        logger.error(f"Scan {scan_id} exceeded Celery soft time limit.")
+        logger.error("ai_task.failed", scan_id=str(scan_id), task_id=task_id, error="SoftTimeLimitExceeded")
         notifier.publish_progress(scan_id, "Cleaning Up", 95)
         Scan.objects.filter(id=scan_id).update(
             status='FAILED',
             completed_at=timezone.now(),
             error_message='AI Analysis timed out before completion. Please retry or scan a smaller branch.',
         )
+    except Exception as exc:
+        logger.error("ai_task.failed", scan_id=str(scan_id), task_id=task_id, error=redact_secrets(str(exc)))
+        raise
 
 
 @shared_task

@@ -315,3 +315,53 @@ class ScanAIWorkflowAndResilienceTestCase(TestCase):
         self.assertEqual(scan.status, "FAILED")
         self.assertIsNotNone(scan.completed_at)
         self.assertIn("Unable to dispatch scan", scan.error_message)
+
+    def test_ai_failure_retains_deterministic_findings_and_marks_failed(self):
+        """If LLM fails (e.g. rate limit/timeout) on vulnerable code, deterministic findings are retained and scan is FAILED."""
+        from unittest.mock import MagicMock, patch
+        from ai.agents.orchestrator import ScanOrchestrator
+
+        class RateLimitError(Exception):
+            status_code = 429
+
+        sample_files = {
+            "db.py": 'cursor.execute(f"SELECT * FROM users WHERE id = {uid}")\n',
+        }
+        scan = Scan.objects.create(repository=self.repo, triggered_by=self.user, status="QUEUED")
+        orchestrator = ScanOrchestrator()
+        service, stages, _ = self._make_orchestration_service(sample_files, orchestrator)
+
+        with patch.dict("os.environ", {"GROQ_API_KEY": "gsk_valid_key_123456"}), \
+             patch("ai.agents.base.time.sleep"):
+            mock_client = MagicMock()
+            mock_client.chat.completions.create.side_effect = RateLimitError("Rate limit exceeded")
+            orchestrator.stream_agent.security_agent._groq_client = mock_client
+            service.execute_scan(str(scan.id))
+
+        scan.refresh_from_db()
+        self.assertEqual(scan.status, "FAILED")
+        self.assertIn("RATE_LIMIT", scan.error_message)
+        self.assertIn("Retained", scan.error_message)
+        self.assertGreaterEqual(Vulnerability.objects.filter(scan=scan).count(), 1)
+        self.assertIn("Cleaning Up", stages)
+
+    def test_duplicate_scan_prevented_and_stale_worker_recovered(self):
+        """Duplicate active scan returns existing scan; stale QUEUED scan (no Celery worker) recovers to FAILED."""
+        from datetime import timedelta
+        from unittest.mock import MagicMock, patch
+        from django.utils import timezone
+        from core.services.orchestrator import trigger_scan, ScanOrchestrationService
+
+        with patch("core.tasks.execute_langgraph_scan.apply_async", return_value=MagicMock(id="task-123")) as mock_apply:
+            scan1 = trigger_scan(repo=self.repo, user=self.user, branch="main")
+            scan2 = trigger_scan(repo=self.repo, user=self.user, branch="main")
+
+        self.assertEqual(scan1.id, scan2.id)
+        self.assertEqual(mock_apply.call_count, 1)
+
+        # Simulate Celery worker never picking up QUEUED scan past threshold
+        Scan.objects.filter(id=scan1.id).update(created_at=timezone.now() - timedelta(minutes=5))
+        scan1.refresh_from_db()
+        recovered = ScanOrchestrationService.recover_stale_scan(scan1)
+        self.assertEqual(recovered.status, "FAILED")
+        self.assertIn("Celery worker", recovered.error_message)

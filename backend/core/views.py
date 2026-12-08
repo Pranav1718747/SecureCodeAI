@@ -238,6 +238,8 @@ class ScanViewSet(viewsets.ModelViewSet):
         repo_param = self.request.query_params.get('repository') or self.request.query_params.get('repository_id')
         if repo_param:
             qs = qs.filter(repository_id=repo_param)
+        if self.action in ('list', 'retrieve'):
+            ScanOrchestrationService.recover_stale_scans(qs)
         return qs
 
     def create(self, request, *args, **kwargs):

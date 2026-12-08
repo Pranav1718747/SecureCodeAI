@@ -41,10 +41,11 @@ export const StageTimeline: React.FC<StageTimelineProps> = ({ currentStage, stat
 
       <div className="flex-1 overflow-y-auto space-y-4 pr-2 custom-scrollbar font-mono text-xs">
         {STAGE_ORDER.map((stage, index) => {
-          const isCompleted = index < currentIndex || status === 'COMPLETED';
-          const isCurrent = index === currentIndex && status !== 'COMPLETED';
-          const isPending = index > currentIndex && status !== 'COMPLETED';
-          const isFailed = status === 'FAILED' && index === currentIndex;
+          const isCleanupAfterFailure = status === 'FAILED' && stage === 'Cleaning Up';
+          const isCompleted = index < currentIndex || status === 'COMPLETED' || isCleanupAfterFailure;
+          const isCurrent = index === currentIndex && status !== 'COMPLETED' && !isCleanupAfterFailure;
+          const isPending = index > currentIndex && status !== 'COMPLETED' && !isCleanupAfterFailure;
+          const isFailed = status === 'FAILED' && index === currentIndex && !isCleanupAfterFailure;
 
           return (
             <motion.div

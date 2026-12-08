@@ -3,6 +3,7 @@
 import tempfile
 import structlog
 import traceback
+from datetime import timedelta
 from django.utils import timezone
 from core.models import Scan, Vulnerability, Repository, AgentLog
 from accounts.models import User
@@ -11,10 +12,26 @@ from ai.utils.redaction import redact_secrets
 
 logger = structlog.get_logger(__name__)
 
+STALE_IN_PROGRESS_MINUTES = 6
+STALE_QUEUED_MINUTES = 3
+
 
 def trigger_scan(repo: Repository, user: User, branch: str = None, commit: str = None) -> Scan:
-    """Creates a Scan record and dispatches the Celery task safely."""
+    """Creates a Scan record (preventing duplicates) and dispatches the Celery task safely."""
     from core.tasks import execute_langgraph_scan
+
+    # Recover any stale scans on this repo before checking for duplicates
+    active_qs = Scan.objects.filter(repository=repo, status__in=['QUEUED', 'IN_PROGRESS'])
+    ScanOrchestrationService.recover_stale_scans(active_qs)
+
+    target_branch = branch or repo.default_branch
+    existing_active = Scan.objects.filter(
+        repository=repo,
+        status__in=['QUEUED', 'IN_PROGRESS'],
+    ).filter(branch_name__in=[branch, target_branch] if branch is None else [branch]).first()
+    if existing_active:
+        logger.info("trigger_scan.duplicate_prevented", scan_id=str(existing_active.id), repo_id=str(repo.id))
+        return existing_active
 
     scan = Scan.objects.create(
         repository=repo,
@@ -53,6 +70,33 @@ class ScanOrchestrationService:
         self.notifier = notifier
         self.file_scanner = file_scanner
         self.ai = ai_orchestrator
+
+    @staticmethod
+    def recover_stale_scan(scan: Scan) -> Scan:
+        """Marks an orphaned QUEUED or IN_PROGRESS scan as FAILED if its timeout window elapsed."""
+        now = timezone.now()
+        stale_reason = None
+        if scan.status == 'IN_PROGRESS':
+            ref_time = scan.started_at or scan.created_at
+            if ref_time and (now - ref_time) > timedelta(minutes=STALE_IN_PROGRESS_MINUTES):
+                stale_reason = "AI Analysis timed out or background worker restarted during execution."
+        elif scan.status == 'QUEUED':
+            if scan.created_at and (now - scan.created_at) > timedelta(minutes=STALE_QUEUED_MINUTES):
+                stale_reason = "Scan remained queued too long; background Celery worker may be unavailable."
+
+        if stale_reason:
+            scan.status = 'FAILED'
+            scan.completed_at = now
+            scan.error_message = stale_reason
+            scan.save(update_fields=['status', 'completed_at', 'error_message'])
+            logger.warning("scan.stale_recovered", scan_id=str(scan.id), reason=stale_reason)
+        return scan
+
+    @classmethod
+    def recover_stale_scans(cls, queryset) -> None:
+        """Recovers any stale QUEUED/IN_PROGRESS scans in the given queryset."""
+        for scan in queryset.filter(status__in=['QUEUED', 'IN_PROGRESS']):
+            cls.recover_stale_scan(scan)
 
     def execute_scan(self, scan_id: str):
         """Loads repo file tree, builds WorkflowState, calls ScanOrchestrator, and updates DB."""
@@ -93,12 +137,10 @@ class ScanOrchestrationService:
                 fatal_errs = [e for e in final_state.errors if e.error_code in ("MISSING_API_KEY", "INVALID_API_KEY")]
                 first_err = fatal_errs[0] if fatal_errs else final_state.errors[0]
                 safe_msg = redact_secrets(first_err.message)
-                if fatal_errs or not final_state.findings:
-                    scan.status = 'FAILED'
-                    scan.error_message = f"AI Analysis Failed ({first_err.error_code}): {safe_msg}"
-                else:
-                    scan.status = 'COMPLETED'
-                    scan.error_message = f"Completed with AI warnings ({first_err.error_code}): {safe_msg}"
+                retained_count = len(final_state.findings)
+                retained_note = f" Retained {retained_count} deterministic finding(s)." if retained_count > 0 else ""
+                scan.status = 'FAILED'
+                scan.error_message = f"AI Analysis Failed ({first_err.error_code}): {safe_msg}{retained_note}"
             else:
                 scan.status = 'COMPLETED'
 
