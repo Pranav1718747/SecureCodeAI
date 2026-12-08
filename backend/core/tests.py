@@ -757,10 +757,9 @@ class OpenRouterMigrationTestCase(TestCase):
         mock_choice.message.content = (
             '{"summary": "Fix SQLi", "explanation": "Use parameterized query", '
             '"reasoning": "Parameterization prevents SQL injection", '
-            '"patch": "x = 2", "diff": "--- a/app.py\\n+++ b/app.py\\n@@ -1 +1 @@\\n-x=1\\n+x=2", '
-            '"unified_diff": "--- a/app.py\\n+++ b/app.py\\n@@ -1 +1 @@\\n-x=1\\n+x=2", '
-            '"files_modified": ["app.py"], "confidence": 0.95, "breaking_change": false, '
-            '"validation": "Unit tests pass", "commit_message": "Fix SQLi", '
+            '"patch": "x = 2", "diff": "--- a/app.py\\n+++ b/app.py\\n@@ -1,1 +1,1 @@\\n-x=1\\n+x=2\\n", '
+            '"files_modified": ["app.py"], "confidence": 95, "breaking_change": false, '
+            '"validation": {"status": "NOT_RUN"}, "commit_message": "Fix SQLi", '
             '"pr_title": "Fix SQLi", "pr_description": "Parameterized query"}'
         )
         mock_resp = MagicMock(choices=[mock_choice], usage=MagicMock(prompt_tokens=10, completion_tokens=20))
@@ -780,7 +779,7 @@ class OpenRouterMigrationTestCase(TestCase):
                 "x = 1",
             )
             self.assertEqual(agent.provider, "openrouter")
-            self.assertIn(meta["source"], ("openrouter", "deterministic"))
+            self.assertEqual(meta["source"], "openrouter")
             self.assertTrue(len(resp.summary) > 0)
 
     def test_openrouter_insufficient_credits_402_not_retried_and_no_groq_fallback(self):
@@ -1096,3 +1095,147 @@ class DefectRegressionTestCase(TestCase):
         self.assertEqual(resp.data["error_code"], "INSUFFICIENT_QUOTA")
         self.assertFalse(resp.data["retryable"])
         self.assertEqual(Patch.objects.filter(vulnerability=self.vuln).count(), 0)
+
+    def test_patch_agent_and_patcher_reject_empty_invalid_and_unapplicable_diffs(self):
+        from unittest.mock import MagicMock, patch
+        from ai.agents.base import AgentInvocationError
+        from ai.patches.agent import PatchAgent, PatchResponse, PatchValidation
+        from core.services.patcher import GitPatchService, PatchGenerationError
+        from core.services.verifier import SandboxVerificationService
+
+        # 1. PatchAgent never fabricates a fallback patch on LLM failure
+        mock_client = MagicMock()
+        mock_client.chat.completions.create.side_effect = Exception("rate limit 429")
+        with patch.dict("os.environ", {"LLM_PROVIDER": "openrouter", "OPENROUTER_API_KEY": "sk-or-v1-test"}):
+            agent = PatchAgent()
+            agent._openrouter_client = mock_client
+            with patch("ai.agents.base.time.sleep"):
+                with self.assertRaises(AgentInvocationError):
+                    agent.generate_patch("SQLi", "desc", "HIGH", "CWE-89", "A03", "app.py", 1, "x = 1")
+
+        # 2. Reject empty, prose-only, no-op, and wrong-file diffs cleanly
+        bad_diffs = [
+            "",
+            "Here is how to fix the SQL injection vulnerability: use parameterized queries.",
+            "--- a/other.py\n+++ b/other.py\n@@ -1,1 +1,1 @@\n-x=1\n+x=2\n",
+            "--- a/app.py\n+++ b/app.py\n@@ -1,1 +1,1 @@\n-x=1\n+x=1\n",
+        ]
+        for bad_diff in bad_diffs:
+            resp = PatchResponse(
+                summary="Test",
+                reasoning="Test",
+                patch="x = 2",
+                diff=bad_diff,
+                confidence=90,
+                breaking_change=False,
+                files_modified=["app.py"],
+                validation=PatchValidation(),
+                commit_message="fix",
+                pr_title="fix",
+                pr_description="fix",
+            )
+            with patch("ai.patches.agent.PatchAgent.generate_patch", return_value=(resp, {"status": "success", "source": "openrouter"})):
+                with self.assertRaises(PatchGenerationError) as ctx:
+                    GitPatchService.generate_patch(self.vuln)
+                self.assertEqual(ctx.exception.error_code, "INVALID_PATCH_OUTPUT")
+
+        # 3. Real non-applicable unified diff marks validation FAILED & REJECTED
+        unapplicable_resp = PatchResponse(
+            summary="Wrong context",
+            reasoning="Won't apply",
+            patch="x = 2",
+            diff="--- a/app.py\n+++ b/app.py\n@@ -1,1 +1,1 @@\n-totally_missing_line = 999\n+x = 2\n",
+            confidence=90,
+            breaking_change=False,
+            files_modified=["app.py"],
+            validation=PatchValidation(),
+            commit_message="fix",
+            pr_title="fix",
+            pr_description="fix",
+        )
+        self.vuln.code_context = "x = 1\n"
+        self.vuln.save(update_fields=["code_context"])
+        with patch("ai.patches.agent.PatchAgent.generate_patch", return_value=(unapplicable_resp, {"status": "success", "source": "openrouter"})):
+            bad_patch = GitPatchService.generate_patch(self.vuln)
+        self.assertEqual(bad_patch.status, "REJECTED")
+        self.assertEqual(bad_patch.ai_response_json["validation"]["status"], "FAILED")
+        self.assertFalse(bad_patch.ai_response_json["validation"]["patch_apply_passed"])
+
+        # 4. Real applicable unified diff runs isolated git worktree validation and records VERIFIED + NOT_RUN checks cleanly
+        good_resp = PatchResponse(
+            summary="Clean fix",
+            reasoning="Safe assignment",
+            patch="x = 2",
+            diff="--- a/app.py\n+++ b/app.py\n@@ -1,1 +1,1 @@\n-x = 1\n+x = 2\n",
+            confidence=95,
+            breaking_change=False,
+            files_modified=["app.py"],
+            validation=PatchValidation(),
+            commit_message="fix",
+            pr_title="fix",
+            pr_description="fix",
+        )
+        with patch("ai.patches.agent.PatchAgent.generate_patch", return_value=(good_resp, {"status": "success", "source": "openrouter"})):
+            good_patch = GitPatchService.generate_patch(self.vuln)
+        self.assertEqual(good_patch.status, "VERIFIED")
+        v = good_patch.ai_response_json["validation"]
+        self.assertEqual(v["status"], "VERIFIED")
+        self.assertTrue(v["patch_apply_passed"])
+        self.assertTrue(v["syntax_passed"])
+        self.assertIsNone(v["tests_passed"])
+
+        # 5. Empty patch fails verification cleanly
+        empty_patch = Patch.objects.create(
+            vulnerability=self.vuln,
+            suggested_by_agent="PatchAgent",
+            diff_content="",
+            explanation="Empty",
+            status="GENERATED",
+        )
+        self.assertFalse(SandboxVerificationService.run_verification(empty_patch))
+        empty_patch.refresh_from_db()
+        self.assertEqual(empty_patch.status, "REJECTED")
+
+    def test_pr_pipeline_blocks_unverified_patches_and_reports_github_auth_failures(self):
+        import logging
+        from unittest.mock import MagicMock, patch
+        from core.services.remediation import GitCommandError, GitHubApiService, PatchApplicationService
+
+        unverified_patch = Patch.objects.create(
+            vulnerability=self.vuln,
+            suggested_by_agent="PatchAgent",
+            diff_content="--- a/app.py\n+++ b/app.py\n@@ -1,1 +1,1 @@\n-x = 1\n+x = 2\n",
+            explanation="Unverified",
+            status="GENERATED",
+            ai_response_json={"validation": {"status": "NOT_RUN"}},
+        )
+        with self.assertRaises(GitCommandError) as ctx:
+            PatchApplicationService.apply_patch(unverified_patch, logging.getLogger("test"))
+        self.assertEqual(ctx.exception.error_code, "PATCH_NOT_VERIFIED")
+
+        verified_patch = Patch.objects.create(
+            vulnerability=self.vuln,
+            suggested_by_agent="PatchAgent",
+            diff_content="--- a/app.py\n+++ b/app.py\n@@ -1,1 +1,1 @@\n-x = 1\n+x = 2\n",
+            explanation="Verified",
+            status="VERIFIED",
+            branch_name="securecode/fix-test",
+            ai_response_json={"validation": {"status": "VERIFIED"}},
+        )
+        self.repo.clone_url = "https://github.com/org/repo.git"
+        self.repo.save(update_fields=["clone_url"])
+
+        # 401 Invalid credentials -> GITHUB_AUTH_FAILED without fake PR URL
+        with patch("config.env.settings.github_token", "ghp_badtoken"):
+            with patch("core.services.remediation.requests.get", return_value=MagicMock(status_code=401)):
+                with self.assertRaises(GitCommandError) as ctx401:
+                    GitHubApiService.create_pull_request(verified_patch, logging.getLogger("test"))
+                self.assertEqual(ctx401.exception.error_code, "GITHUB_AUTH_FAILED")
+
+        # 403 Permission failure -> GITHUB_PERMISSION_DENIED
+        with patch("config.env.settings.github_token", "ghp_limitedtoken"):
+            with patch("core.services.remediation.requests.get", return_value=MagicMock(status_code=403)):
+                with self.assertRaises(GitCommandError) as ctx403:
+                    GitHubApiService.create_pull_request(verified_patch, logging.getLogger("test"))
+                self.assertEqual(ctx403.exception.error_code, "GITHUB_PERMISSION_DENIED")
+

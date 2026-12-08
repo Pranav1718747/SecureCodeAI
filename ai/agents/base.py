@@ -172,7 +172,8 @@ def _classify_error(exc: Exception, provider: str = "groq", model_id: Optional[s
     provider_label = "OpenRouter" if provider == "openrouter" else "Groq"
 
     if isinstance(exc, (json.JSONDecodeError, ValidationError)):
-        return "MALFORMED_RESPONSE", "Model returned malformed or schema-invalid JSON output.", details
+        short_reason = redact_secrets(str(exc)).replace("\n", " ")[:220]
+        return "MALFORMED_RESPONSE", f"Model returned malformed or schema-invalid JSON output ({short_reason}).", details
     if isinstance(exc, ValueError) and ("API_KEY" in safe_err or "missing" in safe_err.lower()):
         if "Empty completion" in safe_err:
             return "MALFORMED_RESPONSE", f"{provider_label} returned an empty response.", details
@@ -302,6 +303,42 @@ class _OpenRouterChatCompletionsClient:
         )
 
 
+def resolve_llm_provider(has_openrouter_client: bool = False, has_groq_client: bool = False) -> str:
+    """Resolve active LLM provider deterministically without silent cross-provider fallback."""
+    if has_openrouter_client:
+        return "openrouter"
+    if has_groq_client:
+        return "groq"
+    explicit = os.environ.get("LLM_PROVIDER", "").strip().lower()
+    if explicit:
+        if explicit not in ("openrouter", "groq"):
+            raise ValueError(f"Unsupported LLM_PROVIDER '{explicit}'. Expected 'openrouter' or 'groq'.")
+        return explicit
+    if os.environ.get("OPENROUTER_API_KEY", "").strip():
+        return "openrouter"
+    if os.environ.get("GROQ_API_KEY", "").strip():
+        return "groq"
+    return "openrouter"
+
+
+def resolve_llm_model(provider: str) -> str:
+    """Resolve canonical model ID for the given provider from environment configuration."""
+    if provider == "openrouter":
+        return (
+            os.environ.get("OPENROUTER_MODEL", "").strip()
+            or os.environ.get("OPENROUTER_MODEL_ID", "").strip()
+            or os.environ.get("LLM_MODEL_ID", "").strip()
+            or "openai/gpt-4o-mini"
+        )
+    if provider == "groq":
+        return (
+            os.environ.get("GROQ_MODEL", "").strip()
+            or os.environ.get("LLM_MODEL_ID", "").strip()
+            or DEFAULT_GROQ_MODEL
+        )
+    raise ValueError(f"Unsupported provider '{provider}' for model resolution.")
+
+
 class BaseAgent(ABC):
     """Abstract Base Class for all SecureCode AI LLM Reasoning Agents."""
 
@@ -327,39 +364,16 @@ class BaseAgent(ABC):
     @property
     def provider(self) -> str:
         """Resolve active LLM provider with OpenRouter as primary default."""
-        if self._openrouter_client is not None:
-            return "openrouter"
-        if self._groq_client is not None:
-            return "groq"
-        explicit = os.environ.get("LLM_PROVIDER", "").strip().lower()
-        if explicit in ("openrouter", "groq"):
-            return explicit
-        has_openrouter = bool(os.environ.get("OPENROUTER_API_KEY", "").strip())
-        has_groq = bool(os.environ.get("GROQ_API_KEY", "").strip())
-        if has_openrouter:
-            return "openrouter"
-        if has_groq:
-            return "groq"
-        return "openrouter"
+        return resolve_llm_provider(
+            has_openrouter_client=self._openrouter_client is not None,
+            has_groq_client=self._groq_client is not None,
+        )
 
     @property
     def model_id(self) -> str:
         if self._explicit_model_id:
             return self._explicit_model_id
-        if self.provider == "openrouter":
-            or_model = (
-                os.environ.get("OPENROUTER_MODEL", "").strip()
-                or os.environ.get("OPENROUTER_MODEL_ID", "").strip()
-            )
-            if or_model:
-                return or_model
-            env_model = os.environ.get("LLM_MODEL_ID", "").strip()
-            return env_model or "openai/gpt-4o-mini"
-        groq_model = os.environ.get("GROQ_MODEL", "").strip()
-        if groq_model:
-            return groq_model
-        env_model = os.environ.get("LLM_MODEL_ID", "").strip()
-        return env_model or DEFAULT_GROQ_MODEL
+        return resolve_llm_model(self.provider)
 
     @property
     def client(self) -> Any:

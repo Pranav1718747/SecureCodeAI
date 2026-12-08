@@ -108,9 +108,17 @@ export const PullRequestTab = ({ prData }: PullRequestTabProps) => {
               </div>
 
               <div className="flex items-center justify-between">
-                <span className="text-[#94A3B8]">AST Validation Status</span>
-                <span className="px-3 py-1 bg-[#18E6A8]/10 text-[#18E6A8] border border-[#18E6A8]/20 rounded-full font-bold">
-                  Verified Safe
+                <span className="text-[#94A3B8]">Validation Status</span>
+                <span
+                  className={`px-3 py-1 rounded-full font-bold border ${
+                    prData.validation_status?.status === 'VERIFIED'
+                      ? 'bg-[#18E6A8]/10 text-[#18E6A8] border-[#18E6A8]/20'
+                      : prData.validation_status?.status === 'FAILED'
+                      ? 'bg-[#F05B68]/10 text-[#F05B68] border-[#F05B68]/20'
+                      : 'bg-[#FBBF24]/10 text-[#FBBF24] border-[#FBBF24]/20'
+                  }`}
+                >
+                  {prData.validation_status?.status || 'NOT_RUN'}
                 </span>
               </div>
             </div>

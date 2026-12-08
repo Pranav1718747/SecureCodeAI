@@ -325,13 +325,25 @@ class PatchViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=['post'])
     def apply_pr(self, request, pk=None):
         patch = self.get_object()
-        pr_url = GitPatchService.create_github_pull_request(patch, request.user)
+        PatchApplicationService.apply_patch(patch, logger=logger)
+        preview_data = PullRequestPreviewService.generate_preview(patch, logger=logger)
         return Response({
             "patch_id": patch.id,
             "status": patch.status,
-            "pull_request_url": pr_url,
-            "opened_at": patch.updated_at
+            "pull_request_url": preview_data.get("pr_url"),
+            "opened_at": patch.updated_at,
+            "pr_preview": preview_data,
         }, status=status.HTTP_200_OK)
+
+    @action(detail=True, methods=['post'])
+    def verify(self, request, pk=None):
+        """Execute isolated worktree patch validation and return updated Patch."""
+        from core.services.verifier import SandboxVerificationService
+
+        patch = self.get_object()
+        SandboxVerificationService.run_verification(patch)
+        patch.refresh_from_db()
+        return Response(PatchSerializer(patch).data, status=status.HTTP_200_OK)
 
     @action(detail=True, methods=['post'])
     def create_pr_preview(self, request, pk=None):
@@ -387,25 +399,25 @@ class PatchViewSet(viewsets.ModelViewSet):
         except Vulnerability.DoesNotExist:
             return Response({"error": "Vulnerability not found"}, status=status.HTTP_404_NOT_FOUND)
             
-        existing_patch = Patch.objects.filter(vulnerability=vuln).first()
-        if existing_patch:
-            is_legacy = False
-            if not existing_patch.ai_response_json:
-                is_legacy = True
-            elif not existing_patch.ai_response_json.get("patch") and not existing_patch.ai_response_json.get("fallback_fix"):
-                is_legacy = True
-            elif existing_patch.diff_content and "--- a/file" in existing_patch.diff_content:
-                is_legacy = True
-                
-            if is_legacy:
-                existing_patch.delete()
-                existing_patch = None
+        force_regen = bool(request.data.get('force'))
+        existing_patch = None
+        if not force_regen:
+            candidate = Patch.objects.filter(vulnerability=vuln).order_by('-created_at').first()
+            if candidate and candidate.status != 'REJECTED' and (candidate.diff_content or '').strip():
+                meta_status = ((candidate.ai_response_json or {}).get('metadata') or {}).get('status')
+                has_fallback_text = (
+                    'fallback' in (candidate.diff_content or '').lower()
+                    or 'fallback explanation due to an llm invocation error' in (candidate.explanation or '').lower()
+                )
+                if candidate.ai_response_json and meta_status == 'success' and not has_fallback_text:
+                    existing_patch = candidate
 
         if existing_patch:
             metadata = existing_patch.ai_response_json.get("metadata", {}) if existing_patch.ai_response_json else {}
             return Response({
-                "success": metadata.get("status", "success") == "success",
-                "status": metadata.get("status", "success"),
+                "success": True,
+                "status": existing_patch.status,
+                "generation_status": metadata.get("generation_status", "GENERATED"),
                 "source": metadata.get("source", os.environ.get("LLM_PROVIDER", "openrouter")),
                 "retry_count": metadata.get("retry_count", 0),
                 "patch_id": existing_patch.id,
@@ -414,7 +426,6 @@ class PatchViewSet(viewsets.ModelViewSet):
                 "unified_diff": existing_patch.diff_content,
                 "split_diff": existing_patch.diff_content,
                 "patched_code": existing_patch.ai_response_json.get("patch", "") if existing_patch.ai_response_json else "",
-                "fallback_patch": existing_patch.ai_response_json.get("fallback_fix", None) if existing_patch.ai_response_json else None,
                 "confidence": existing_patch.ai_response_json.get("confidence", 0) if existing_patch.ai_response_json else 0,
                 "validation": existing_patch.ai_response_json.get("validation", {}) if existing_patch.ai_response_json else {},
                 "metadata": metadata,
@@ -425,8 +436,9 @@ class PatchViewSet(viewsets.ModelViewSet):
             patch = GitPatchService.generate_patch(vuln)
             metadata = patch.ai_response_json.get("metadata", {})
             return Response({
-                "success": metadata.get("status", "success") == "success",
-                "status": metadata.get("status", "success"),
+                "success": True,
+                "status": patch.status,
+                "generation_status": metadata.get("generation_status", "GENERATED"),
                 "source": metadata.get("source", os.environ.get("LLM_PROVIDER", "openrouter")),
                 "retry_count": metadata.get("retry_count", 0),
                 "patch_id": patch.id,
@@ -435,7 +447,6 @@ class PatchViewSet(viewsets.ModelViewSet):
                 "unified_diff": patch.diff_content,
                 "split_diff": patch.diff_content,
                 "patched_code": patch.ai_response_json.get("patch", ""),
-                "fallback_patch": patch.ai_response_json.get("fallback_fix", None),
                 "confidence": patch.ai_response_json.get("confidence", 0),
                 "validation": patch.ai_response_json.get("validation", {}),
                 "metadata": metadata,
