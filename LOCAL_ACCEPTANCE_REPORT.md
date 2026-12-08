@@ -50,3 +50,39 @@
 ## 7. Remaining External Blockers
 1. **OpenRouter Credits:** Local `.env` key is `is_free_tier: true`; paid models such as `openai/gpt-4o-mini` require OpenRouter account credits for 2048+ token calls.
 2. **GitHub Token:** Local `.env` `GITHUB_TOKEN` returns `401 Bad credentials` on `https://api.github.com/user`; opening a real remote GitHub PR requires a valid PAT with `repo`/`pull_requests` scopes and a GitHub repository remote.
+
+
+---
+
+## OpenRouter Quota, Token Budget & LLM Provider Architecture (2026-12-09)
+
+- **Branch:** `local-qa-mission` (local only, zero pushes, zero Render deploys)
+- **Quota Root Cause:** `GET https://openrouter.ai/api/v1/key` confirmed `is_free_tier: true`, `limit_remaining: null`, `free_model_daily_requests: {used: 22, limit: 50, remaining: 28}`. Paid `openai/gpt-4o-mini` failed with HTTP 402 when requesting `2048` output tokens against ~285 affordable paid tokens.
+- **Architectural Fix:**
+  - Created `ai/agents/budget.py` (`resolve_agent_config`, `evaluate_token_budget`, `fetch_openrouter_key_budget`, `fetch_openrouter_model_info`) supporting per-agent overrides (`SECURITY_AGENT_*`, `PATCH_AGENT_*`, `CRITIC_AGENT_*`), pre-flight token budget checks, and refusing `<512`-token patch generation with `INSUFFICIENT_QUOTA`.
+  - Wired `ai/agents/budget.py` into `ai/agents/base.py` (`BaseAgent`), including `error.metadata.limit_source` / `remedy_hint` extraction and `openrouter_in_flight_budget` 402 retry policy.
+  - Optimized `ai/patches/agent.py` prompt and tightened `backend/core/services/patcher.py` context window (`+/- 45` lines), forwarding structured quota metadata through `PatchGenerationError` and `backend/core/views.py` (`PatchViewSet.generate`).
+  - Updated `frontend/src/components/workspace/tabs/AIPatchTab.tsx` to render `"AI Provider Quota Insufficient"` with agent, model, required/available output budget, category, and remediation.
+- **Verification:**
+  - Real OpenRouter API tests: `nvidia/nemotron-3.5-super-vl:free` (`diff_len=289`) and `openrouter/free` (`diff_len=290`) succeeded with real `PatchAgent` diff generation.
+  - Backend tests: `python3 backend/manage.py test accounts core -v 2` -> `76` tests passed (`OK`).
+
+
+### Final Acceptance Verification (2026-12-09)
+- **Token Budget & Error Classification (11 scenarios verified):**
+  - `1_above`: `PROCEED 1024`, `2_below`: `REDUCE_MAX_TOKENS 749`, `3_lt512`: `INSUFFICIENT_QUOTA 256`, `4_small` (`min_required_output_tokens=256`): `REDUCE_MAX_TOKENS 299`, `5_large`: `PROCEED 16384`, `6_large_in`: `PROCEED 100000`, `7_missing`: `PROCEED 1024`, `8_404`: `MODEL_NOT_FOUND False`, `9_402_cred`: `INSUFFICIENT_QUOTA False`, `10_402_inf`: `INSUFFICIENT_QUOTA True`, `11_429`: `RATE_LIMIT True`.
+- **Browser / Live E2E Note:**
+  - Chrome Remote Debugging (`DevToolsActivePort` ENOENT) and Playwright were unavailable in this environment, so live Chromium UI execution could not be completed.
+  - All backend unit/integration tests (`76` passed), real OpenRouter API `PatchAgent` calls (`nvidia/nemotron-3.5-super-vl:free`, `openrouter/free`), and frontend production build (`vite build`) passed.
+
+
+### Blocker Resolution & Live Browser Acceptance Update (2026-12-09)
+- **QA Environment:**
+  - Port `8000` is occupied by an unrelated `uvicorn` process (`PID 3314`).
+  - Started Django on `127.0.0.1:8001` (`LOGIN_STATUS:405` on `/api/auth/login/`), Celery worker (`redis://localhost:6379/1`, `PONG`), and Vite on `http://localhost:5173`.
+- **Browser Automation:**
+  - Installed `playwright` (`1.65.3`) and Chromium Headless Shell (`v1255`) in the local Python environment.
+  - Playwright Chromium successfully loaded `http://localhost:5173/login` (`SecureCodeAI - AI Security Engineer Platform`).
+  - **Remaining Blocker:** The frontend continued sending auth requests to `http://127.0.0.1:8000/api` (`401 /api/auth/me`, `404 /api/auth/token/refresh/`) instead of `127.0.0.1:8001/api`, so live browser login/scan/patch E2E could not complete.
+- **Token-Budget Context-Window Fix:**
+  - Updated `ai/agents/budget.py` to enforce `model_info.context_length`: prompts leaving fewer than `min_required_output_tokens` in the context window now return `INSUFFICIENT_QUOTA` instead of `PROCEED`.

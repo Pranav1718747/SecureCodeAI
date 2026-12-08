@@ -56,27 +56,20 @@ class PatchAgent(BaseAgent):
         """Generate a patch for a specific vulnerability using rich context."""
         logger.info("patch_agent.generate_patch.started", vulnerability_title=vulnerability_title, file=file_path)
         
-        prompt = f"""You are a Principal Application Security Engineer. Your task is to generate a secure, production-ready remediation for a vulnerability.
+        prompt = f"""Principal AppSec Engineer: generate a minimal, surgical remediation preserving existing formatting, naming, and architecture.
 
-You MUST NEVER rewrite unrelated code. Keep the patch minimal and surgical. You MUST preserve existing formatting, naming conventions, and architecture.
+Vulnerability: {vulnerability_title} | Severity: {severity} | CWE: {cwe_id} | OWASP: {owasp_category}
+File: {file_path}:{line_number}
+Description: {description}
 
-### Vulnerability Context
-- **Title:** {vulnerability_title}
-- **Severity:** {severity}
-- **CWE:** {cwe_id}
-- **OWASP:** {owasp_category}
-- **File:** {file_path}
-- **Vulnerable Line:** {line_number}
-- **Description:** {description}
-
-### Actual Repository Code Context (Around Line {line_number})
+Code context around line {line_number}:
 ```
 {redact_secrets(code_context)}
 ```
 
-Generate a secure replacement for the vulnerable code, using the exact library APIs and DB placeholder style shown in the context (for example, `?` for `sqlite3`), including any directly coupled lines such as cursor execution calls, and preserving exact indentation.
-Provide a syntactically valid unified Git diff (`diff --git a/{file_path} b/{file_path}`, `--- a/{file_path}`, `+++ b/{file_path}`, accurate `@@ -old_start,old_count +new_start,new_count @@` hunk headers, and real unchanged context lines from the code above).
-Output your response as structured JSON matching the provided schema exactly.
+Return JSON matching the schema with:
+- secure replacement using exact library APIs and DB placeholder style shown (e.g. `?` for `sqlite3`), including coupled lines and exact indentation
+- valid unified Git diff (`diff --git a/{file_path} b/{file_path}`, `--- a/{file_path}`, `+++ b/{file_path}`, accurate `@@ ... @@` hunk headers, and real unchanged context lines).
 """
         try:
             response, metadata = self.invoke_with_metadata(

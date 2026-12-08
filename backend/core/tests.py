@@ -1384,3 +1384,91 @@ class ForensicPhasePipelineTestCase(TestCase):
         self.assertIn("heartbeat timed out", recovered.error_message.lower())
 
 
+
+
+class OpenRouterBudgetAndQuotaTests(TestCase):
+    """Tests for per-agent OpenRouter configuration, token budget evaluation, and 402 limit_source handling."""
+
+    def test_resolve_agent_config_per_agent_overrides(self):
+        import os
+        from unittest.mock import patch
+        from ai.agents.budget import resolve_agent_config
+
+        with patch.dict(
+            os.environ,
+            {
+                "LLM_PROVIDER": "openrouter",
+                "OPENROUTER_MODEL": "nvidia/nemotron-3.5-super-vl:free",
+                "PATCH_AGENT_MODEL": "openrouter/free",
+                "PATCH_AGENT_MAX_OUTPUT_TOKENS": "1536",
+            },
+            clear=False,
+        ):
+            sec_cfg = resolve_agent_config("SecurityAgent")
+            patch_cfg = resolve_agent_config("PatchAgent")
+            self.assertEqual(sec_cfg.provider, "openrouter")
+            self.assertEqual(sec_cfg.model_id, "nvidia/nemotron-3.5-super-vl:free")
+            self.assertEqual(patch_cfg.model_id, "openrouter/free")
+            self.assertEqual(patch_cfg.max_output_tokens, 1536)
+
+    def test_evaluate_token_budget_proceed_for_free_model(self):
+        from ai.agents.budget import evaluate_token_budget
+
+        decision = evaluate_token_budget(
+            provider="openrouter",
+            model_id="nvidia/nemotron-3.5-super-vl:free",
+            prompt_text="fix sql injection",
+            requested_max_tokens=2048,
+            key_info={"is_free_tier": True, "limit_remaining": None},
+            model_info={"context_length": 1000000, "max_completion_tokens": 131072, "pricing": {"prompt": "0", "completion": "0"}},
+        )
+        self.assertEqual(decision.decision, "PROCEED")
+        self.assertGreaterEqual(decision.effective_max_tokens, 2048)
+
+    def test_evaluate_token_budget_reduces_when_affordable_above_min(self):
+        from ai.agents.budget import evaluate_token_budget
+
+        decision = evaluate_token_budget(
+            provider="openrouter",
+            model_id="openai/gpt-4o-mini",
+            prompt_text="fix sql injection",
+            requested_max_tokens=2048,
+            api_key="sk-or-test",
+            key_info={"is_free_tier": True, "limit_remaining": 0.0005},
+            model_info={"context_length": 128000, "max_completion_tokens": 16384, "pricing": {"prompt": "0.00000015", "completion": "0.0000006"}},
+        )
+        self.assertEqual(decision.decision, "REDUCE_MAX_TOKENS")
+        self.assertGreaterEqual(decision.effective_max_tokens, 512)
+        self.assertLess(decision.effective_max_tokens, 2048)
+
+    def test_evaluate_token_budget_refuses_under_512_tokens_for_patch(self):
+        from ai.agents.budget import evaluate_token_budget
+
+        decision = evaluate_token_budget(
+            provider="openrouter",
+            model_id="openai/gpt-4o-mini",
+            prompt_text="fix sql injection",
+            requested_max_tokens=2048,
+            api_key="sk-or-test",
+            key_info={"is_free_tier": True, "limit_remaining": 0.000171},
+            model_info={"context_length": 128000, "max_completion_tokens": 16384, "pricing": {"prompt": "0.00000015", "completion": "0.0000006"}},
+        )
+        self.assertEqual(decision.decision, "INSUFFICIENT_QUOTA")
+        self.assertEqual(decision.requested_max_tokens, 2048)
+        self.assertLess(decision.available_output_tokens, 512)
+
+    def test_402_limit_source_retry_policy(self):
+        from ai.agents.base import _is_retryable
+
+        class Fake402Error(Exception):
+            def __init__(self, limit_source: str):
+                self.status_code = 402
+                self.body = {
+                    "error": {
+                        "message": "Quota exceeded",
+                        "metadata": {"limit_source": limit_source},
+                    }
+                }
+
+        self.assertTrue(_is_retryable(Fake402Error("openrouter_in_flight_budget")))
+        self.assertFalse(_is_retryable(Fake402Error("openrouter_credits")))

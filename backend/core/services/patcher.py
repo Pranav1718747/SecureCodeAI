@@ -16,10 +16,18 @@ logger = structlog.get_logger(__name__)
 class PatchGenerationError(Exception):
     """Raised when the configured LLM provider fails to generate a real patch."""
 
-    def __init__(self, message: str, error_code: str = "AI_PATCH_FAILED", retryable: bool = True, provider: str = "openrouter"):
+    def __init__(
+        self,
+        message: str,
+        error_code: str = "AI_PATCH_FAILED",
+        retryable: bool = True,
+        provider: str = "openrouter",
+        details: dict | None = None,
+    ):
         self.error_code = error_code
         self.retryable = retryable
         self.provider = provider
+        self.details = details or {}
         super().__init__(message)
 
 
@@ -161,8 +169,8 @@ class GitPatchService:
                 try:
                     with open(full_path, 'r', encoding='utf-8') as f:
                         lines = f.readlines()
-                        start_line = max(0, vulnerability.line_start - 101)
-                        end_line = min(len(lines), vulnerability.line_end + 100)
+                        start_line = max(0, vulnerability.line_start - 46)
+                        end_line = min(len(lines), vulnerability.line_end + 45)
                         code_context = "".join(lines[start_line:end_line])
                 except Exception as e:
                     logger.error("failed_to_read_vulnerable_file", error=str(e))
@@ -183,8 +191,8 @@ class GitPatchService:
                         if os.path.exists(cand_path):
                             with open(cand_path, "r", encoding="utf-8", errors="replace") as f:
                                 lines = f.readlines()
-                                start_line = max(0, vulnerability.line_start - 101)
-                                end_line = min(len(lines), vulnerability.line_end + 100)
+                                start_line = max(0, vulnerability.line_start - 46)
+                                end_line = min(len(lines), vulnerability.line_end + 45)
                                 code_context = "".join(lines[start_line:end_line])
                 except Exception as ctx_exc:
                     logger.info("patcher.repo_context_clone_skipped", reason=redact_secrets(str(ctx_exc))[:160])
@@ -211,6 +219,7 @@ class GitPatchService:
                 error_code=e.error_code,
                 retryable=getattr(e, "is_retryable_failure", False),
                 provider=agent.provider,
+                details=getattr(e, "details", {}) or {},
             ) from e
 
         if response is None or metadata.get("status") != "success":
@@ -219,6 +228,7 @@ class GitPatchService:
                 error_code=metadata.get("error_code", "AI_PATCH_FAILED"),
                 retryable=metadata.get("retryable", True),
                 provider=metadata.get("provider", agent.provider),
+                details=metadata.get("details") or {},
             )
 
         normalized_diff = _normalize_unified_diff(response.diff, vulnerability.file_path)
