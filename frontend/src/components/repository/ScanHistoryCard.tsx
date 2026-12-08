@@ -54,8 +54,8 @@ export const ScanHistoryCard: React.FC<ScanHistoryCardProps> = ({
   const [isMenuOpen, setIsMenuOpen] = useState(false);
   const menuRef = useRef<HTMLDivElement>(null);
 
-  const isCompleted = scan.status === 'COMPLETED';
-  const isFailed = scan.status === 'FAILED';
+  const isCompleted = scan.status === 'COMPLETED' || scan.status === 'PARTIAL_SUCCESS';
+  const isFailed = scan.status === 'FAILED' || scan.status === 'CANCELLED';
   const isRunning = scan.status === 'IN_PROGRESS' || scan.status === 'QUEUED';
   const isArchived = scan.status === 'ARCHIVED';
 

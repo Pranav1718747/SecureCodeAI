@@ -259,6 +259,13 @@ class ScanViewSet(viewsets.ModelViewSet):
         
         return Response(ScanSerializer(scan).data, status=status.HTTP_201_CREATED)
 
+    @action(detail=True, methods=['post'])
+    def cancel(self, request, pk=None):
+        """Idempotently cancel an active scan while preserving collected findings."""
+        scan = self.get_object()
+        cancelled_scan = ScanOrchestrationService.cancel_scan(scan)
+        return Response(ScanSerializer(cancelled_scan).data, status=status.HTTP_200_OK)
+
 
 class VulnerabilityViewSet(viewsets.ModelViewSet):
     permission_classes = [IsAuthenticated, IsOrgMember]

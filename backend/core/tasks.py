@@ -41,7 +41,7 @@ def execute_langgraph_scan(self, scan_id):
 
     service = ScanOrchestrationService(vcs, notifier, scanner, ai_orchestrator)
     try:
-        service.execute_scan(scan_id)
+        service.execute_scan(scan_id, task_id=str(task_id) if task_id else None)
         scan = Scan.objects.filter(id=scan_id).first()
         if scan and scan.status == 'FAILED':
             logger.error("ai_task.failed", scan_id=str(scan_id), task_id=task_id, error=redact_secrets(scan.error_message))
@@ -49,11 +49,30 @@ def execute_langgraph_scan(self, scan_id):
             logger.info("ai_task.completed", scan_id=str(scan_id), task_id=task_id, status=scan.status if scan else "UNKNOWN")
     except SoftTimeLimitExceeded:
         logger.error("ai_task.failed", scan_id=str(scan_id), task_id=task_id, error="SoftTimeLimitExceeded")
-        notifier.publish_progress(scan_id, "Cleaning Up", 95)
+        notifier.publish_progress(scan_id, "Cleaning Up", 98)
+        has_findings = Vulnerability.objects.filter(scan_id=scan_id).exists()
+        terminal_status = 'PARTIAL_SUCCESS' if has_findings else 'FAILED'
+        err_msg = (
+            'AI Analysis exceeded worker time limit; retained deterministic security findings.'
+            if has_findings
+            else 'AI Analysis timed out before completion. Please retry or scan a smaller branch.'
+        )
         Scan.objects.filter(id=scan_id).update(
-            status='FAILED',
+            status=terminal_status,
+            current_stage=terminal_status,
+            stage_label='Completed (Partial AI)' if terminal_status == 'PARTIAL_SUCCESS' else 'Failed',
+            progress_pct=100.0,
+            ai_status='DEGRADED' if has_findings else 'FAILED',
+            ai_error='SoftTimeLimitExceeded',
             completed_at=timezone.now(),
-            error_message='AI Analysis timed out before completion. Please retry or scan a smaller branch.',
+            last_heartbeat_at=timezone.now(),
+            error_message=err_msg,
+        )
+        notifier.publish_progress(
+            scan_id,
+            'Completed (Partial AI)' if terminal_status == 'PARTIAL_SUCCESS' else 'Failed',
+            100,
+            details={'status': terminal_status, 'error_message': err_msg},
         )
     except Exception as exc:
         logger.error("ai_task.failed", scan_id=str(scan_id), task_id=task_id, error=redact_secrets(str(exc)))
@@ -62,9 +81,9 @@ def execute_langgraph_scan(self, scan_id):
 
 @shared_task
 def watchdog_stuck_scans():
-    """Periodic task marking IN_PROGRESS scans running > 30min as FAILED."""
-    thirty_mins_ago = timezone.now() - timedelta(minutes=30)
-    Scan.objects.filter(status='IN_PROGRESS', started_at__lt=thirty_mins_ago).update(status='FAILED')
+    """Periodic task recovering orphaned IN_PROGRESS/QUEUED scans cleanly."""
+    qs = Scan.objects.filter(status__in=['IN_PROGRESS', 'QUEUED'])
+    ScanOrchestrationService.recover_stale_scans(qs)
 
 
 @shared_task

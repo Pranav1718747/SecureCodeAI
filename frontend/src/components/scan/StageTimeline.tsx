@@ -1,31 +1,51 @@
 import React from 'react';
 import { motion } from 'framer-motion';
-import { CheckCircle2, Loader2, Circle, AlertCircle, Activity } from 'lucide-react';
+import { CheckCircle2, Loader2, Circle, AlertCircle, AlertTriangle, Activity } from 'lucide-react';
 
 const STAGE_ORDER = [
   'Cloning Repository',
   'Analyzing File Tree',
-  'Language Detection',
-  'Dependency Analysis',
-  'AST Parsing',
-  'Semgrep Scan',
-  'Bandit Scan',
-  'Secret Detection',
+  'Static Security Scanning',
+  'Findings Aggregation',
   'Building Workflow Plan',
   'AI Analysis',
   'Cleaning Up',
 ];
 
+const STAGE_ALIASES: Record<string, string> = {
+  'Language Detection': 'Analyzing File Tree',
+  'Dependency Analysis': 'Static Security Scanning',
+  'AST Parsing': 'Static Security Scanning',
+  'Semgrep Scan': 'Static Security Scanning',
+  'Bandit Scan': 'Static Security Scanning',
+  'Secret Detection': 'Static Security Scanning',
+  'Static Analysis': 'Static Security Scanning',
+  'Completed': 'Cleaning Up',
+  'Completed (Partial AI)': 'Cleaning Up',
+  'Failed': 'AI Analysis',
+  'Cancelled': 'Cleaning Up',
+};
+
 interface StageTimelineProps {
   currentStage: string;
   status: string;
+  aiStatus?: string;
   errorMessage?: string | null;
 }
 
-export const StageTimeline: React.FC<StageTimelineProps> = ({ currentStage, status, errorMessage }) => {
-  let currentIndex = STAGE_ORDER.indexOf(currentStage);
-  if (currentIndex === -1 && status === 'COMPLETED') currentIndex = STAGE_ORDER.length;
-  if (currentIndex === -1 && status === 'FAILED') currentIndex = STAGE_ORDER.indexOf('AI Analysis');
+export const StageTimeline: React.FC<StageTimelineProps> = ({
+  currentStage,
+  status,
+  aiStatus,
+  errorMessage,
+}) => {
+  const normalizedStage = STAGE_ALIASES[currentStage] || currentStage;
+  const isTerminalSuccess = status === 'COMPLETED' || status === 'PARTIAL_SUCCESS';
+  const isTerminalFailure = status === 'FAILED' || status === 'CANCELLED';
+
+  let currentIndex = STAGE_ORDER.indexOf(normalizedStage);
+  if (isTerminalSuccess) currentIndex = STAGE_ORDER.length;
+  if (currentIndex === -1 && isTerminalFailure) currentIndex = STAGE_ORDER.indexOf('AI Analysis');
 
   return (
     <motion.div
@@ -41,11 +61,19 @@ export const StageTimeline: React.FC<StageTimelineProps> = ({ currentStage, stat
 
       <div className="flex-1 overflow-y-auto space-y-4 pr-2 custom-scrollbar font-mono text-xs">
         {STAGE_ORDER.map((stage, index) => {
-          const isCleanupAfterFailure = status === 'FAILED' && stage === 'Cleaning Up';
-          const isCompleted = index < currentIndex || status === 'COMPLETED' || isCleanupAfterFailure;
-          const isCurrent = index === currentIndex && status !== 'COMPLETED' && !isCleanupAfterFailure;
-          const isPending = index > currentIndex && status !== 'COMPLETED' && !isCleanupAfterFailure;
-          const isFailed = status === 'FAILED' && index === currentIndex && !isCleanupAfterFailure;
+          const isCleanupAfterTerminal = isTerminalFailure && stage === 'Cleaning Up';
+          const isDegradedAI =
+            stage === 'AI Analysis' &&
+            (status === 'PARTIAL_SUCCESS' || aiStatus === 'DEGRADED');
+          const isCompleted =
+            !isDegradedAI &&
+            (index < currentIndex || isTerminalSuccess || isCleanupAfterTerminal);
+          const isCurrent =
+            index === currentIndex && !isTerminalSuccess && !isCleanupAfterTerminal;
+          const isPending =
+            index > currentIndex && !isTerminalSuccess && !isCleanupAfterTerminal;
+          const isFailed =
+            isTerminalFailure && index === currentIndex && !isCleanupAfterTerminal;
 
           return (
             <motion.div
@@ -56,6 +84,7 @@ export const StageTimeline: React.FC<StageTimelineProps> = ({ currentStage, stat
               className="flex items-start gap-3 group"
             >
               <div className="flex flex-col items-center mt-0.5">
+                {isDegradedAI && <AlertTriangle className="h-4 w-4 text-[#FBBF24]" />}
                 {isCompleted && <CheckCircle2 className="h-4 w-4 text-[#18E6A8]" />}
                 {isCurrent && !isFailed && <Loader2 className="h-4 w-4 text-blue-400 animate-spin" />}
                 {isFailed && <AlertCircle className="h-4 w-4 text-[#F05B68]" />}
@@ -72,7 +101,9 @@ export const StageTimeline: React.FC<StageTimelineProps> = ({ currentStage, stat
               <div>
                 <div
                   className={`text-xs font-semibold transition-colors ${
-                    isCurrent
+                    isDegradedAI
+                      ? 'text-[#FBBF24]'
+                      : isCurrent
                       ? 'text-[#18E6A8]'
                       : isCompleted
                       ? 'text-[#F8FAFC]'
@@ -88,8 +119,16 @@ export const StageTimeline: React.FC<StageTimelineProps> = ({ currentStage, stat
                     animate={{ opacity: 1 }}
                     className="text-[10px] text-blue-400 mt-0.5 font-bold animate-pulse"
                   >
-                    Processing stage telemetry...
+                    {stage === 'AI Analysis'
+                      ? 'Waiting for AI provider response...'
+                      : 'Executing stage...'}
                   </motion.div>
+                )}
+
+                {isDegradedAI && (
+                  <div className="text-[10px] text-[#FBBF24] mt-0.5 font-bold">
+                    {errorMessage || 'AI analysis degraded; deterministic findings preserved.'}
+                  </div>
                 )}
 
                 {isFailed && (

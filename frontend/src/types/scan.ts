@@ -1,9 +1,46 @@
+export type ScanStatus =
+  | 'QUEUED'
+  | 'IN_PROGRESS'
+  | 'COMPLETED'
+  | 'PARTIAL_SUCCESS'
+  | 'FAILED'
+  | 'CANCELLED'
+  | 'ARCHIVED';
+
+export interface ScanAnalysisMetadata {
+  historical_avg_seconds?: number | null;
+  total_repo_files?: number;
+  static_scanned_files?: number;
+  static_findings_saved?: number;
+  static_duplicates_removed?: number;
+  ai_batches_completed?: number;
+  ai_batches_failed?: number;
+  ai_tokens_used?: number;
+  ai_retry_count?: number;
+  ai_budget_exhausted?: boolean;
+  truncated_files?: string[];
+  skipped_low_priority_files?: string[];
+  cleanup_completed?: boolean;
+  total_duration_ms?: number;
+}
+
 export interface Scan {
   id: string;
   repository: string; // ID
   branch_name: string;
   commit_hash: string | null;
-  status: 'QUEUED' | 'IN_PROGRESS' | 'COMPLETED' | 'FAILED' | 'ARCHIVED';
+  status: ScanStatus;
+  current_stage?: string;
+  stage_label?: string;
+  progress_pct?: number;
+  processed_files?: number;
+  total_files?: number;
+  ai_status?: 'PENDING' | 'RUNNING' | 'COMPLETED' | 'DEGRADED' | 'FAILED' | 'SKIPPED';
+  ai_provider?: string | null;
+  ai_model?: string | null;
+  ai_error?: string | null;
+  historical_avg_seconds?: number | null;
+  analysis_metadata?: ScanAnalysisMetadata;
   total_vulnerabilities: number;
   trigger_source: string;
   started_at: string | null;

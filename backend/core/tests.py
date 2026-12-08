@@ -316,8 +316,8 @@ class ScanAIWorkflowAndResilienceTestCase(TestCase):
         self.assertIsNotNone(scan.completed_at)
         self.assertIn("Unable to dispatch scan", scan.error_message)
 
-    def test_ai_failure_retains_deterministic_findings_and_marks_failed(self):
-        """If LLM fails (e.g. rate limit/timeout) on vulnerable code, deterministic findings are retained and scan is FAILED."""
+    def test_ai_failure_retains_deterministic_findings_and_marks_partial_success(self):
+        """If LLM fails (e.g. rate limit/timeout) on vulnerable code, deterministic findings are retained and scan reaches PARTIAL_SUCCESS."""
         from unittest.mock import MagicMock, patch
         from ai.agents.orchestrator import ScanOrchestrator
 
@@ -339,7 +339,9 @@ class ScanAIWorkflowAndResilienceTestCase(TestCase):
             service.execute_scan(str(scan.id))
 
         scan.refresh_from_db()
-        self.assertEqual(scan.status, "FAILED")
+        self.assertEqual(scan.status, "PARTIAL_SUCCESS")
+        self.assertEqual(scan.ai_status, "DEGRADED")
+        self.assertEqual(scan.progress_pct, 100.0)
         self.assertIn("RATE_LIMIT", scan.error_message)
         self.assertIn("Retained", scan.error_message)
         self.assertGreaterEqual(Vulnerability.objects.filter(scan=scan).count(), 1)
@@ -365,3 +367,149 @@ class ScanAIWorkflowAndResilienceTestCase(TestCase):
         recovered = ScanOrchestrationService.recover_stale_scan(scan1)
         self.assertEqual(recovered.status, "FAILED")
         self.assertIn("Celery worker", recovered.error_message)
+
+    def test_heartbeat_stale_recovery_preserves_partial_findings(self):
+        """Stalled IN_PROGRESS worker past heartbeat window recovers to PARTIAL_SUCCESS when findings exist."""
+        from datetime import timedelta
+        from django.utils import timezone
+        from core.services.orchestrator import ScanOrchestrationService
+
+        scan = Scan.objects.create(
+            repository=self.repo,
+            triggered_by=self.user,
+            status="IN_PROGRESS",
+            current_stage="AI_ANALYSIS",
+            progress_pct=97.0,
+            last_heartbeat_at=timezone.now() - timedelta(seconds=120),
+            total_vulnerabilities=1,
+        )
+        recovered = ScanOrchestrationService.recover_stale_scan(scan)
+        self.assertEqual(recovered.status, "PARTIAL_SUCCESS")
+        self.assertEqual(recovered.progress_pct, 100.0)
+        self.assertEqual(recovered.ai_status, "FAILED")
+
+    def test_secret_detection_avoids_env_ref_false_positives_and_catches_real_secrets(self):
+        """Env variable references must not be flagged; genuine hardcoded secrets must be detected and redacted."""
+        from ai.security.detectors import scan_file_heuristics
+
+        code = (
+            'import os\n'
+            'OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY")\n'
+            'GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "")\n'
+            'password = "Password123!"\n'
+            'FALLBACK_KEY = os.environ.get("SECRET_KEY", "django-insecure-hardcoded-fallback")\n'
+        )
+        findings = scan_file_heuristics("tests/test_config.py", code)
+        lines_flagged = {f.line_number for f in findings}
+        self.assertNotIn(2, lines_flagged)
+        self.assertNotIn(3, lines_flagged)
+        self.assertIn(4, lines_flagged)
+        self.assertIn(5, lines_flagged)
+        for f in findings:
+            self.assertNotIn("Password123!", f.code_snippet)
+            self.assertNotIn("django-insecure-hardcoded-fallback", f.code_snippet)
+
+    def test_openrouter_provider_context_overflow_and_bounded_budget(self):
+        """OpenRouter provider handles 413/context overflow, rate-limit Retry-After cap, and file caps cleanly."""
+        import os
+        from unittest.mock import MagicMock, patch
+        from ai.agents.base import _ProviderHTTPStatusError
+        from ai.agents.orchestrator import ScanOrchestrator
+
+        # Many clean files exceeding AI_MAX_FILES_PER_SCAN + one vulnerable file
+        sample_files = {f"src/mod_{i}.py": f"val_{i} = {i}\n" for i in range(10)}
+        sample_files["src/auth.py"] = 'password = "SuperSecretPassword123!"\n'
+
+        scan = Scan.objects.create(repository=self.repo, triggered_by=self.user, status="QUEUED")
+        orchestrator = ScanOrchestrator()
+        service, stages, created_dirs = self._make_orchestration_service(sample_files, orchestrator)
+
+        fake_ok_resp = MagicMock()
+        fake_ok_resp.status_code = 200
+        fake_ok_resp.json.return_value = {
+            "choices": [{"message": {"content": '{"findings": []}'}}],
+            "usage": {"prompt_tokens": 50, "completion_tokens": 10},
+        }
+
+        call_count = 0
+
+        def fake_post(*args, **kwargs):
+            nonlocal call_count
+            call_count += 1
+            # First call triggers context overflow -> agent retries once with tighter truncation -> succeeds
+            if call_count == 1:
+                resp_413 = MagicMock()
+                resp_413.status_code = 413
+                resp_413.text = "Request too large / maximum context length exceeded"
+                resp_413.headers = {}
+                resp_413.json.return_value = {"error": {"message": "maximum context length exceeded"}}
+                return resp_413
+            return fake_ok_resp
+
+        with patch.dict(
+            "os.environ",
+            {
+                "LLM_PROVIDER": "openrouter",
+                "OPENROUTER_API_KEY": "sk-or-v1-testkey1234567890",
+                "AI_MAX_FILES_PER_SCAN": "3",
+            },
+            clear=False,
+        ), patch("ai.agents.base.httpx.Client") as mock_http:
+            mock_http.return_value.__enter__.return_value.post.side_effect = fake_post
+            service.execute_scan(str(scan.id))
+
+        scan.refresh_from_db()
+        self.assertEqual(scan.status, "COMPLETED")
+        self.assertEqual(scan.ai_provider, "openrouter")
+        self.assertEqual(scan.progress_pct, 100.0)
+        self.assertGreaterEqual(Vulnerability.objects.filter(scan=scan).count(), 1)
+        self.assertGreaterEqual(len(scan.analysis_metadata.get("skipped_low_priority_files", [])), 1)
+        self.assertFalse(os.path.exists(created_dirs[0]))
+
+    def test_state_machine_immutability_and_idempotent_cancel_endpoint(self):
+        """Completed scans cannot revert; active scans can be cancelled idempotently."""
+        from core.services.state_machine import ScanLifecycleManager
+
+        scan_done = Scan.objects.create(
+            repository=self.repo,
+            triggered_by=self.user,
+            status="COMPLETED",
+            current_stage="COMPLETED",
+            progress_pct=100.0,
+        )
+        mgr = ScanLifecycleManager(str(scan_done.id))
+        res = mgr.transition("AI_ANALYSIS", new_status="IN_PROGRESS", progress_pct=50.0)
+        self.assertFalse(res["transitioned"])
+        scan_done.refresh_from_db()
+        self.assertEqual(scan_done.status, "COMPLETED")
+        self.assertEqual(scan_done.progress_pct, 100.0)
+
+        active_scan = Scan.objects.create(
+            repository=self.repo,
+            triggered_by=self.user,
+            status="IN_PROGRESS",
+            current_stage="AI_ANALYSIS",
+            progress_pct=80.0,
+        )
+        client = APIClient()
+        client.force_authenticate(user=self.user)
+        cancel_res = client.post(f"/api/v1/reviews/scans/{active_scan.id}/cancel/")
+        self.assertEqual(cancel_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(cancel_res.data["status"], "CANCELLED")
+        self.assertEqual(cancel_res.data["progress_pct"], 100.0)
+
+    def test_slow_redis_websocket_notifier_never_blocks_scan_completion(self):
+        """Even if channel_layer.group_send hangs/times out, WebSocketNotifier exits within bounded timeout."""
+        import asyncio
+        from unittest.mock import MagicMock, patch
+        from core.services.notifier import WebSocketNotifier
+
+        async def _never_returns(*args, **kwargs):
+            await asyncio.sleep(5)
+
+        mock_layer = MagicMock()
+        mock_layer.group_send.side_effect = _never_returns
+
+        with patch("channels.layers.get_channel_layer", return_value=mock_layer), \
+             patch("core.services.notifier.WS_NOTIFY_TIMEOUT_SECONDS", 0.05):
+            WebSocketNotifier().publish_progress("scan-1", "AI Analysis", 80)

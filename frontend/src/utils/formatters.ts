@@ -53,9 +53,11 @@ export const severityColor = (level: string): string => {
 export const statusColor = (status: string): string => {
   const map: Record<string, string> = {
     COMPLETED: 'text-emerald-400',
+    PARTIAL_SUCCESS: 'text-amber-400',
     IN_PROGRESS: 'text-blue-400',
     PENDING: 'text-yellow-400',
     FAILED: 'text-red-400',
+    CANCELLED: 'text-slate-400',
     QUEUED: 'text-slate-400',
   };
   return map[status?.toUpperCase()] || 'text-slate-400';

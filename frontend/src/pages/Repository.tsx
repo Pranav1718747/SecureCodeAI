@@ -307,9 +307,9 @@ export const RepositoryPage: React.FC = () => {
       }))
       .filter((s) => {
         // Tab Filter
-        if (activeFilter === 'Completed') return s.status === 'COMPLETED';
+        if (activeFilter === 'Completed') return s.status === 'COMPLETED' || s.status === 'PARTIAL_SUCCESS';
         if (activeFilter === 'Running') return s.status === 'IN_PROGRESS' || s.status === 'QUEUED';
-        if (activeFilter === 'Failed') return s.status === 'FAILED';
+        if (activeFilter === 'Failed') return s.status === 'FAILED' || s.status === 'CANCELLED';
         if (activeFilter === 'Archived') return s.status === 'ARCHIVED';
         return s.status !== 'ARCHIVED'; // 'All' hides archived
       })
@@ -427,7 +427,15 @@ export const RepositoryPage: React.FC = () => {
                         <RunningScanCard
                           key={scan.id}
                           scan={scan}
-                          onStop={() => addActivity(`Stopped scan #${scan.id.split('-')[0]}`, Trash2, 'text-[#F05B68]')}
+                          onStop={async () => {
+                            try {
+                              const updated = await scanService.cancelScan(scan.id);
+                              setScans((prev) => prev.map((s) => (s.id === scan.id ? updated : s)));
+                              addActivity(`Stopped scan #${scan.id.split('-')[0]}`, Trash2, 'text-[#F05B68]');
+                            } catch {
+                              addActivity(`Failed to stop scan #${scan.id.split('-')[0]}`, ShieldAlert, 'text-[#F05B68]');
+                            }
+                          }}
                           onPause={() => addActivity(`Paused scan #${scan.id.split('-')[0]}`, ShieldAlert, 'text-[#FBBF24]')}
                           onRestart={() => addActivity(`Restarted scan #${scan.id.split('-')[0]}`, Play, 'text-blue-400')}
                         />

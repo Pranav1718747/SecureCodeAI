@@ -59,10 +59,37 @@ class GitWebhookSerializer(serializers.Serializer):
 # ---------------------------------------------------------------------------
 
 class ScanSerializer(serializers.ModelSerializer):
+    historical_avg_seconds = serializers.SerializerMethodField()
+
     class Meta:
         model = Scan
         fields = '__all__'
-        read_only_fields = ['status', 'started_at', 'completed_at', 'total_vulnerabilities', 'created_at']
+        read_only_fields = [
+            'status',
+            'current_stage',
+            'stage_label',
+            'progress_pct',
+            'processed_files',
+            'total_files',
+            'ai_status',
+            'ai_provider',
+            'ai_model',
+            'ai_error',
+            'task_id',
+            'stage_timestamps',
+            'analysis_metadata',
+            'last_heartbeat_at',
+            'started_at',
+            'completed_at',
+            'total_vulnerabilities',
+            'created_at',
+        ]
+
+    def get_historical_avg_seconds(self, obj):
+        meta = getattr(obj, 'analysis_metadata', None) or {}
+        if 'historical_avg_seconds' in meta and meta['historical_avg_seconds'] is not None:
+            return meta['historical_avg_seconds']
+        return None
 
 
 class ScanCreateSerializer(serializers.ModelSerializer):

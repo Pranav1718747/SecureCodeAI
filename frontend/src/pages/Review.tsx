@@ -98,7 +98,12 @@ const WorkspaceLayout = ({ scanId }: { scanId: string }) => {
   const [isCreatingPR, setIsCreatingPR] = useState(false);
 
   useEffect(() => {
-    if (scan?.status === 'COMPLETED' || scan?.status === 'FAILED') {
+    if (
+      scan?.status === 'COMPLETED' ||
+      scan?.status === 'PARTIAL_SUCCESS' ||
+      scan?.status === 'FAILED' ||
+      scan?.status === 'CANCELLED'
+    ) {
       scanService.getVulnerabilities(scanId).then((vulnsData) => {
         if (vulnsData.results.length > 0) {
           setSelectedVuln((prev) => prev || vulnsData.results[0]);
@@ -180,6 +185,25 @@ const WorkspaceLayout = ({ scanId }: { scanId: string }) => {
           <AlertCircle className="h-4 w-4 flex-shrink-0" />
           <span>
             <strong>Scan Failed:</strong> {redactSecrets(scan.error_message) || 'AI analysis failed before completion.'}
+          </span>
+        </div>
+      )}
+
+      {scan.status === 'PARTIAL_SUCCESS' && (
+        <div className="px-6 py-3 bg-[#FBBF24]/10 border-b border-[#FBBF24]/30 flex items-center gap-3 text-xs font-mono text-[#FBBF24]">
+          <AlertCircle className="h-4 w-4 flex-shrink-0" />
+          <span>
+            <strong>Partial Success (Static Findings Preserved):</strong>{' '}
+            {redactSecrets(scan.error_message || scan.ai_error) || 'AI analysis was degraded; deterministic static findings remain available below.'}
+          </span>
+        </div>
+      )}
+
+      {scan.status === 'CANCELLED' && (
+        <div className="px-6 py-3 bg-slate-800/80 border-b border-white/10 flex items-center gap-3 text-xs font-mono text-[#94A3B8]">
+          <AlertCircle className="h-4 w-4 flex-shrink-0" />
+          <span>
+            <strong>Scan Cancelled:</strong> {redactSecrets(scan.error_message) || 'Execution was cancelled; partial findings are shown below.'}
           </span>
         </div>
       )}

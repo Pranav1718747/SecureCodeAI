@@ -61,6 +61,14 @@ services:
         sync: false
       - key: GROQ_API_KEY
         sync: false
+      - key: OPENROUTER_API_KEY
+        sync: false
+      - key: LLM_PROVIDER
+        sync: false
+      - key: AI_MAX_FILES_PER_SCAN
+        value: "24"
+      - key: AI_WALL_CLOCK_BUDGET_SECONDS
+        value: "150"
       - key: GITHUB_TOKEN
         sync: false
 

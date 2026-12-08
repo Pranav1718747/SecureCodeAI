@@ -18,12 +18,21 @@ class AgentError(BaseModel):
 
 
 class WorkflowMetadata(BaseModel):
-    """Metadata tracking scan execution context."""
+    """Metadata tracking scan execution context, budgets, and truncation accounting."""
 
     request_id: Optional[str] = None
     started_at: Optional[str] = None
     model_version: Optional[str] = None
+    provider: Optional[str] = None
     total_tokens_used: int = 0
+    ai_retry_count: int = 0
+    ai_deadline_epoch: Optional[float] = None
+    ai_budget_exhausted: bool = False
+    ai_batches_completed: int = 0
+    ai_batches_failed: int = 0
+    truncated_files: list[str] = Field(default_factory=list)
+    skipped_files: list[str] = Field(default_factory=list)
+    deduplicated_findings_removed: int = 0
 
 
 class WorkflowState(BaseModel):
@@ -35,6 +44,8 @@ class WorkflowState(BaseModel):
     local_repo_path: str = ""
     branch: str = "main"
     file_tree: list[str] = Field(default_factory=list)
+    finding_files: list[str] = Field(default_factory=list)
+    deterministic_pass_done: bool = False
     scan_plan: Optional[Any] = None
     files_to_scan: list[str] = Field(default_factory=list)
     total_files: int = 0

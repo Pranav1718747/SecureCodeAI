@@ -1,109 +1,247 @@
-"""Base Agent Abstraction for Groq LLM Invocations.
+"""Base Agent Abstraction for Groq and OpenRouter LLM Invocations.
 
-Provides robust LLM calls, smart retry classification (retryable vs
-non-retryable errors), exponential backoff, and Pydantic response
-parsing for all reasoning agents.
+Provides multi-provider LLM calls with explicit connect/read/write/pool timeouts,
+smart retry classification (retryable vs non-retryable errors), Retry-After backoff,
+and strict Pydantic response validation for all reasoning agents.
 """
 
 import json
+import os
 import time
 import uuid
 from abc import ABC, abstractmethod
-from typing import Type, TypeVar, Any, Optional
+from types import SimpleNamespace
+from typing import Any, Optional, Type, TypeVar
 
+import httpx
 import structlog
 from pydantic import BaseModel, ValidationError
+
 from ai.utils.redaction import redact_secrets
 
 logger = structlog.get_logger(__name__)
 
 T = TypeVar("T", bound=BaseModel)
 
-
-# ---------------------------------------------------------------------------
-# Error Classification
-# ---------------------------------------------------------------------------
-
 # Exceptions that should NEVER be retried (fail immediately)
 _NON_RETRYABLE_TYPES = (
-    ValueError,          # missing API key, bad config
-    ValidationError,     # pydantic parse failure
+    ValueError,
+    ValidationError,
     json.JSONDecodeError,
 )
 
-# Groq SDK error names that are non-retryable
-_NON_RETRYABLE_GROQ_NAMES = {"AuthenticationError", "BadRequestError"}
-
-# Groq SDK error names that ARE retryable
-_RETRYABLE_GROQ_NAMES = {"RateLimitError", "APIConnectionError", "APITimeoutError"}
-
-# HTTP status codes that are retryable
+_NON_RETRYABLE_ERROR_NAMES = {"AuthenticationError", "PermissionDeniedError", "BadRequestError"}
+_RETRYABLE_ERROR_NAMES = {"RateLimitError", "APIConnectionError", "APITimeoutError", "InternalServerError"}
 _RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
 
 
+class _ProviderHTTPStatusError(Exception):
+    """Structured HTTP error raised by direct OpenRouter client calls."""
+
+    def __init__(self, message: str, status_code: int, headers: Optional[dict[str, str]] = None):
+        super().__init__(message)
+        self.status_code = status_code
+        self.headers = headers or {}
+
+
+def _extract_status_code(exc: Exception) -> Optional[int]:
+    status_code = getattr(exc, "status_code", None)
+    if status_code is not None:
+        return int(status_code)
+    resp = getattr(exc, "response", None)
+    if resp is not None and getattr(resp, "status_code", None) is not None:
+        return int(resp.status_code)
+    return None
+
+
+def _extract_retry_after_seconds(exc: Exception) -> Optional[float]:
+    headers = getattr(exc, "headers", None)
+    if not headers:
+        resp = getattr(exc, "response", None)
+        headers = getattr(resp, "headers", None) if resp is not None else None
+    if not headers:
+        return None
+    raw = headers.get("retry-after") or headers.get("Retry-After")
+    if not raw:
+        return None
+    try:
+        return max(0.5, float(str(raw).strip()))
+    except ValueError:
+        return None
+
+
+def _is_context_overflow_message(msg: str) -> bool:
+    lowered = msg.lower()
+    return any(
+        needle in lowered
+        for needle in (
+            "context_length_exceeded",
+            "maximum context length",
+            "too many tokens",
+            "request too large",
+            "prompt is too long",
+            "reduce the length",
+        )
+    )
+
+
+def _is_quota_message(msg: str) -> bool:
+    lowered = msg.lower()
+    return any(
+        needle in lowered
+        for needle in (
+            "insufficient credits",
+            "insufficient quota",
+            "exceeded your current quota",
+            "payment required",
+            "billing",
+        )
+    )
+
+
 def _is_retryable(exc: Exception) -> bool:
-    """Return True if the exception is worth retrying."""
-    # Explicit non-retryable types
+    """Return True if the exception is transient and bounded retries may succeed."""
     if isinstance(exc, _NON_RETRYABLE_TYPES):
         return False
 
     exc_name = type(exc).__name__
-
-    # Groq SDK non-retryable
-    if exc_name in _NON_RETRYABLE_GROQ_NAMES:
+    if exc_name in _NON_RETRYABLE_ERROR_NAMES:
         return False
 
-    # Groq SDK retryable
-    if exc_name in _RETRYABLE_GROQ_NAMES:
-        return True
+    status_code = _extract_status_code(exc)
+    if status_code == 402:
+        return False
+    if status_code in (400, 401, 403, 413):
+        return False
+    if _is_quota_message(str(exc)) or _is_context_overflow_message(str(exc)):
+        return False
 
-    # Groq APIStatusError — check HTTP status code
-    status_code = getattr(exc, "status_code", None)
+    if exc_name in _RETRYABLE_ERROR_NAMES:
+        return True
     if status_code is not None:
         return status_code in _RETRYABLE_STATUS_CODES
 
-    # Python stdlib network errors
-    if isinstance(exc, (ConnectionError, TimeoutError, OSError)):
+    if isinstance(exc, (ConnectionError, TimeoutError, OSError, httpx.TimeoutException, httpx.ConnectError, httpx.NetworkError)):
         return True
 
-    # Default: retry unknown errors (safer than crashing)
     return True
 
 
-def _classify_error(exc: Exception) -> tuple[str, str]:
+def _classify_error(exc: Exception, provider: str = "groq") -> tuple[str, str]:
     """Classify an LLM exception into (error_code, safe_human_message)."""
     exc_name = type(exc).__name__
-    status_code = getattr(exc, "status_code", None)
+    status_code = _extract_status_code(exc)
     safe_err = redact_secrets(str(exc))
+    provider_label = "OpenRouter" if provider == "openrouter" else "Groq"
 
-    if isinstance(exc, ValueError) and "GROQ_API_KEY" in safe_err:
-        return "MISSING_API_KEY", "GROQ_API_KEY is missing or not configured."
-    if exc_name == "AuthenticationError" or status_code == 401:
-        return "INVALID_API_KEY", "Groq API authentication failed (invalid GROQ_API_KEY)."
+    if isinstance(exc, ValueError) and ("API_KEY" in safe_err or "missing" in safe_err.lower()):
+        if "Empty completion" in safe_err:
+            return "MALFORMED_RESPONSE", f"{provider_label} returned an empty response."
+        return "MISSING_API_KEY", safe_err
+    if exc_name in ("AuthenticationError", "PermissionDeniedError") or status_code in (401, 403):
+        return "INVALID_API_KEY", f"{provider_label} authentication failed (invalid or unauthorized API key)."
+    if status_code == 402 or _is_quota_message(safe_err):
+        return "INSUFFICIENT_QUOTA", f"{provider_label} account quota or credits exhausted."
+    if _is_context_overflow_message(safe_err) or status_code == 413:
+        return "CONTEXT_OVERFLOW", f"{provider_label} prompt exceeded model context window."
     if exc_name == "RateLimitError" or status_code == 429:
-        return "RATE_LIMIT", "Groq API rate limit exceeded. Retrying or falling back."
-    if exc_name == "APITimeoutError" or isinstance(exc, TimeoutError):
-        return "TIMEOUT", "Groq API request timed out."
-    if exc_name == "APIConnectionError" or isinstance(exc, ConnectionError):
-        return "CONNECTION_ERROR", "Unable to reach Groq API due to a network/connection error."
+        return "RATE_LIMIT", f"{provider_label} API rate limit exceeded. Retrying or falling back."
+    if status_code in (500, 502, 503, 504) or exc_name == "InternalServerError":
+        return "PROVIDER_UNAVAILABLE", f"{provider_label} service temporarily unavailable (HTTP {status_code or 503})."
+    if exc_name == "APITimeoutError" or isinstance(exc, (TimeoutError, httpx.TimeoutException)):
+        return "TIMEOUT", f"{provider_label} API request timed out."
+    if exc_name == "APIConnectionError" or isinstance(exc, (ConnectionError, httpx.ConnectError, httpx.NetworkError)):
+        return "CONNECTION_ERROR", f"Unable to reach {provider_label} API due to a network/connection error."
     if isinstance(exc, (json.JSONDecodeError, ValidationError)):
         return "MALFORMED_RESPONSE", "Model returned malformed or schema-invalid JSON output."
-    if exc_name == "BadRequestError" or status_code in (400, 413):
-        return "BAD_REQUEST", f"Groq API rejected request: {safe_err[:200]}"
+    if exc_name == "BadRequestError" or status_code == 400:
+        return "BAD_REQUEST", f"{provider_label} API rejected request: {safe_err[:200]}"
     return "API_ERROR", safe_err[:250] or exc_name
 
 
 class AgentInvocationError(Exception):
     """Raised when an agent invocation fails after retries."""
 
-    def __init__(self, message: str, original_exception: Optional[Exception] = None,
-                 retry_count: int = 0, is_retryable_failure: bool = True,
-                 error_code: str = "API_ERROR"):
+    def __init__(
+        self,
+        message: str,
+        original_exception: Optional[Exception] = None,
+        retry_count: int = 0,
+        is_retryable_failure: bool = True,
+        error_code: str = "API_ERROR",
+    ):
         super().__init__(redact_secrets(message))
         self.original_exception = original_exception
         self.retry_count = retry_count
         self.is_retryable_failure = is_retryable_failure
         self.error_code = error_code
+
+
+class _OpenRouterChatCompletionsClient:
+    """Minimal HTTP client calling OpenRouter's OpenAI-compatible Chat Completions endpoint."""
+
+    def __init__(self, api_key: str, base_url: str, timeout: float):
+        self.api_key = api_key
+        self.base_url = base_url.rstrip("/")
+        self.timeout_cfg = httpx.Timeout(connect=10.0, read=timeout, write=10.0, pool=5.0)
+        self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create_completion))
+
+    def _create_completion(
+        self,
+        *,
+        model: str,
+        messages: list[dict[str, Any]],
+        temperature: float = 0.0,
+        max_tokens: int = 2048,
+        response_format: Optional[dict[str, Any]] = None,
+        timeout: Optional[float] = None,
+    ) -> Any:
+        timeout_cfg = (
+            httpx.Timeout(connect=10.0, read=float(timeout), write=10.0, pool=5.0)
+            if timeout is not None
+            else self.timeout_cfg
+        )
+        headers = {
+            "Authorization": f"Bearer {self.api_key}",
+            "Content-Type": "application/json",
+            "HTTP-Referer": os.environ.get("FRONTEND_URL", "https://securecode-frontend.onrender.com"),
+            "X-Title": "SecureCode AI",
+        }
+        payload: dict[str, Any] = {
+            "model": model,
+            "messages": messages,
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+        }
+        if response_format:
+            payload["response_format"] = response_format
+
+        with httpx.Client(timeout=timeout_cfg) as http_client:
+            resp = http_client.post(f"{self.base_url}/chat/completions", headers=headers, json=payload)
+
+        if resp.status_code >= 400:
+            err_detail = resp.text[:400]
+            try:
+                err_json = resp.json()
+                if isinstance(err_json, dict) and isinstance(err_json.get("error"), dict):
+                    err_detail = str(err_json["error"].get("message") or err_detail)
+            except Exception:
+                pass
+            raise _ProviderHTTPStatusError(err_detail, status_code=resp.status_code, headers=dict(resp.headers))
+
+        body = resp.json()
+        choices_raw = body.get("choices") or []
+        content = ""
+        if choices_raw and isinstance(choices_raw[0], dict):
+            content = (choices_raw[0].get("message") or {}).get("content") or ""
+        usage_raw = body.get("usage") or {}
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content=content))],
+            usage=SimpleNamespace(
+                prompt_tokens=int(usage_raw.get("prompt_tokens") or 0),
+                completion_tokens=int(usage_raw.get("completion_tokens") or 0),
+            ),
+        )
 
 
 class BaseAgent(ABC):
@@ -113,39 +251,75 @@ class BaseAgent(ABC):
         self,
         model_id: str = None,
         temperature: float = 0.0,
-        region_name: str = None,  # Kept for backward compatibility
-        max_tokens: int = 4096,
+        region_name: str = None,
+        max_tokens: int = 2048,
         timeout: float = None,
     ) -> None:
-        """Initialize BaseAgent with Groq parameters.
-
-        Args:
-            model_id: Groq model identifier.
-            temperature: Sampling temperature (0.0 for deterministic reasoning).
-            region_name: Kept for compatibility.
-            max_tokens: Maximum tokens in response.
-            timeout: Explicit HTTP request timeout in seconds.
-        """
-        import os
-        self.model_id = model_id or os.environ.get("LLM_MODEL_ID", "llama-3.1-8b-instant")
+        self._explicit_model_id = model_id
         self.region_name = region_name or os.environ.get("AWS_REGION_NAME", "us-east-1")
         self.temperature = temperature
         self.max_tokens = max_tokens
-        self.timeout = float(timeout if timeout is not None else os.environ.get("LLM_REQUEST_TIMEOUT_SECONDS", "25.0"))
+        self.timeout = float(
+            timeout if timeout is not None else os.environ.get("LLM_REQUEST_TIMEOUT_SECONDS", "25.0")
+        )
         self._groq_client: Any = None
+        self._openrouter_client: Any = None
+
+    @property
+    def provider(self) -> str:
+        """Resolve active LLM provider cleanly without assuming Groq-only deployments."""
+        if self._groq_client is not None:
+            return "groq"
+        explicit = os.environ.get("LLM_PROVIDER", "").strip().lower()
+        if explicit in ("openrouter", "groq"):
+            return explicit
+        has_openrouter = bool(os.environ.get("OPENROUTER_API_KEY", "").strip())
+        has_groq = bool(os.environ.get("GROQ_API_KEY", "").strip())
+        if has_openrouter and not has_groq:
+            return "openrouter"
+        return "groq"
+
+    @property
+    def model_id(self) -> str:
+        env_model = os.environ.get("LLM_MODEL_ID", "").strip()
+        if env_model:
+            return env_model
+        if self.provider == "openrouter":
+            or_model = os.environ.get("OPENROUTER_MODEL_ID", "").strip()
+            if or_model:
+                return or_model
+            return "meta-llama/llama-3.1-8b-instruct:free"
+        return self._explicit_model_id or "llama-3.1-8b-instant"
 
     @property
     def client(self) -> Any:
-        """Lazy load Groq client with explicit timeout and disabled hidden SDK retries."""
+        """Lazy load Groq or OpenRouter client with explicit timeouts and zero hidden retries."""
+        active_provider = self.provider
+        if active_provider == "openrouter":
+            if self._openrouter_client is None:
+                api_key = os.environ.get("OPENROUTER_API_KEY", "").strip()
+                if not api_key:
+                    raise ValueError("OPENROUTER_API_KEY environment variable is missing.")
+                base_url = os.environ.get("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1")
+                self._openrouter_client = _OpenRouterChatCompletionsClient(
+                    api_key=api_key,
+                    base_url=base_url,
+                    timeout=self.timeout,
+                )
+            return self._openrouter_client
+
         if self._groq_client is None:
-            import os
             from groq import Groq
 
             api_key = os.environ.get("GROQ_API_KEY", "").strip()
             if not api_key:
                 raise ValueError("GROQ_API_KEY environment variable is missing.")
 
-            self._groq_client = Groq(api_key=api_key, timeout=self.timeout, max_retries=0)
+            self._groq_client = Groq(
+                api_key=api_key,
+                timeout=httpx.Timeout(connect=10.0, read=self.timeout, write=10.0, pool=5.0),
+                max_retries=0,
+            )
         return self._groq_client
 
     def invoke(
@@ -154,26 +328,14 @@ class BaseAgent(ABC):
         response_schema: Type[T],
         max_retries: int = 2,
         backoff_factor: float = 1.5,
+        scan_id: Optional[str] = None,
     ) -> T:
-        """Invoke LLM with prompt and parse structured output into Pydantic model.
-
-        Args:
-            prompt: Text prompt formatted with system/context/task tags.
-            response_schema: Target Pydantic model class.
-            max_retries: Number of retry attempts on failure.
-            backoff_factor: Multiplier for exponential backoff delay.
-
-        Returns:
-            T: Instance of target Pydantic response schema.
-
-        Raises:
-            AgentInvocationError: If invocation or parsing fails after retries.
-        """
         result, _ = self.invoke_with_metadata(
             prompt=prompt,
             response_schema=response_schema,
             max_retries=max_retries,
             backoff_factor=backoff_factor,
+            scan_id=scan_id,
         )
         return result
 
@@ -183,20 +345,23 @@ class BaseAgent(ABC):
         response_schema: Type[T],
         max_retries: int = 2,
         backoff_factor: float = 1.5,
+        scan_id: Optional[str] = None,
     ) -> tuple[T, dict]:
-        """Invoke LLM and return (parsed_result, metadata).
-
-        metadata keys: request_id, source, status, retry_count,
-        latency_ms, prompt_tokens, completion_tokens, model_id, error.
-        """
+        """Invoke configured LLM provider and return validated (parsed_result, metadata)."""
         request_id = str(uuid.uuid4())[:8]
+        active_provider = self.provider
+        active_model = self.model_id
         log = logger.bind(
             agent=self.__class__.__name__,
-            model_id=self.model_id,
+            scan_id=str(scan_id) if scan_id else None,
+            provider=active_provider,
+            model=active_model,
+            model_id=active_model,
             schema=response_schema.__name__,
             request_id=request_id,
+            stage="AI_ANALYSIS",
         )
-        log.info("agent_invocation.started")
+        log.info("agent_invocation.started", lifecycle_event="LLM_REQUEST_STARTED", retry_count=0)
 
         delay = 1.0
         last_exception: Optional[Exception] = None
@@ -209,66 +374,79 @@ class BaseAgent(ABC):
             try:
                 schema_dict = response_schema.model_json_schema()
                 schema_str = json.dumps(schema_dict, indent=2)
-                enriched_prompt = f"{prompt}\n\nYou MUST return a valid JSON object matching this JSON Schema exactly:\n{schema_str}"
+                enriched_prompt = (
+                    f"{prompt}\n\n"
+                    f"You MUST return a valid JSON object matching this JSON Schema exactly:\n{schema_str}"
+                )
 
                 log.info(
                     "llm_provider.request_initiated",
+                    lifecycle_event="LLM_REQUEST_STARTED",
                     attempt=attempt,
-                    provider="groq",
+                    retry_count=attempt - 1,
                     prompt_chars=len(enriched_prompt),
                     timeout_seconds=self.timeout,
+                    status="IN_PROGRESS",
                 )
                 response = self.client.chat.completions.create(
-                    model=self.model_id,
-                    messages=[
-                        {"role": "user", "content": enriched_prompt}
-                    ],
+                    model=active_model,
+                    messages=[{"role": "user", "content": enriched_prompt}],
                     temperature=self.temperature,
                     max_tokens=self.max_tokens,
                     response_format={"type": "json_object"},
                     timeout=self.timeout,
                 )
+                recv_ms = round((time.monotonic() - attempt_start) * 1000)
                 log.info(
                     "llm_provider.response_received",
+                    lifecycle_event="LLM_RESPONSE_RECEIVED",
                     attempt=attempt,
-                    provider="groq",
-                    latency_ms=round((time.monotonic() - attempt_start) * 1000),
+                    retry_count=attempt - 1,
+                    duration_ms=recv_ms,
+                    latency_ms=recv_ms,
+                    status="RECEIVED",
                 )
 
-                completion_text = response.choices[0].message.content
-                if not completion_text:
+                choices = getattr(response, "choices", None) or []
+                completion_text = choices[0].message.content if choices else ""
+                if not completion_text or not str(completion_text).strip():
                     raise ValueError("Empty completion returned by LLM.")
-                parsed_result = self._parse_response(
-                    completion_text, response_schema
-                )
+                parsed_result = self._parse_response(str(completion_text), response_schema)
                 log.info(
                     "llm_provider.response_parsed",
+                    lifecycle_event="LLM_RESPONSE_VALIDATED",
                     attempt=attempt,
-                    schema=response_schema.__name__,
+                    retry_count=attempt - 1,
+                    status="VALIDATED",
                 )
 
-                usage = getattr(response, 'usage', None)
-                input_tokens = usage.prompt_tokens if usage else 0
-                output_tokens = usage.completion_tokens if usage else 0
+                usage = getattr(response, "usage", None)
+                input_tokens = int(getattr(usage, "prompt_tokens", 0) or 0) if usage else 0
+                output_tokens = int(getattr(usage, "completion_tokens", 0) or 0) if usage else 0
                 latency_ms = round((time.monotonic() - attempt_start) * 1000)
 
                 log.info(
                     "agent_invocation.completed",
+                    lifecycle_event="LLM_RESPONSE_VALIDATED",
                     attempt=attempt,
+                    retry_count=attempt - 1,
                     input_tokens=input_tokens,
                     output_tokens=output_tokens,
+                    duration_ms=latency_ms,
                     latency_ms=latency_ms,
+                    status="COMPLETED",
                 )
 
                 metadata = {
                     "request_id": request_id,
-                    "source": "groq",
+                    "source": active_provider,
+                    "provider": active_provider,
                     "status": "success",
                     "retry_count": attempt - 1,
                     "latency_ms": round((time.monotonic() - start_time) * 1000),
                     "prompt_tokens": input_tokens,
                     "completion_tokens": output_tokens,
-                    "model_id": self.model_id,
+                    "model_id": active_model,
                     "error": None,
                 }
                 return parsed_result, metadata
@@ -276,17 +454,20 @@ class BaseAgent(ABC):
             except Exception as e:
                 last_exception = e
                 latency_ms = round((time.monotonic() - attempt_start) * 1000)
-                error_code, safe_msg = _classify_error(e)
+                error_code, safe_msg = _classify_error(e, provider=active_provider)
 
-                # Non-retryable: fail immediately
                 if not _is_retryable(e):
                     log.error(
                         "agent_invocation.non_retryable_error",
+                        lifecycle_event="AI_ANALYSIS_FAILED",
                         attempt=attempt,
+                        retry_count=attempt - 1,
                         error_code=error_code,
                         error=safe_msg,
                         error_type=type(e).__name__,
+                        duration_ms=latency_ms,
                         latency_ms=latency_ms,
+                        status="FAILED",
                     )
                     raise AgentInvocationError(
                         f"Agent {self.__class__.__name__} hit non-retryable error ({error_code}): {safe_msg}",
@@ -296,16 +477,20 @@ class BaseAgent(ABC):
                         error_code=error_code,
                     ) from e
 
-                # Retryable: log and backoff
-                sleep_delay = min(delay, 5.0)
+                retry_after = _extract_retry_after_seconds(e)
+                sleep_delay = min(retry_after if retry_after is not None else delay, 8.0)
                 log.warning(
                     "agent_invocation.retryable_error",
+                    lifecycle_event="AI_ANALYSIS_FAILED",
                     attempt=attempt,
+                    retry_count=attempt - 1,
                     error_code=error_code,
                     error=safe_msg,
                     error_type=type(e).__name__,
                     next_retry_delay=sleep_delay if attempt < max_retries else None,
+                    duration_ms=latency_ms,
                     latency_ms=latency_ms,
+                    status="RETRYING" if attempt < max_retries else "FAILED",
                 )
 
             if attempt < max_retries:
@@ -313,13 +498,21 @@ class BaseAgent(ABC):
                 delay *= backoff_factor
 
         total_latency = round((time.monotonic() - start_time) * 1000)
-        final_code, final_msg = _classify_error(last_exception) if last_exception else ("API_ERROR", "Unknown error")
+        final_code, final_msg = (
+            _classify_error(last_exception, provider=active_provider)
+            if last_exception
+            else ("API_ERROR", "Unknown error")
+        )
         log.error(
             "agent_invocation.failed_all_retries",
+            lifecycle_event="AI_ANALYSIS_FAILED",
             max_retries=max_retries,
+            retry_count=attempts_made,
             error_code=final_code,
             error=final_msg,
+            duration_ms=total_latency,
             total_latency_ms=total_latency,
+            status="FAILED",
         )
         raise AgentInvocationError(
             f"Agent {self.__class__.__name__} failed after {max_retries} retries ({final_code}): {final_msg}",
@@ -329,13 +522,8 @@ class BaseAgent(ABC):
             error_code=final_code,
         )
 
-    def _parse_response(
-        self, completion_text: str, response_schema: Type[T]
-    ) -> T:
-        """Extract and parse JSON payload into Pydantic model.
-
-        Handles plain JSON string or markdown-fenced ```json ... ``` blocks.
-        """
+    def _parse_response(self, completion_text: str, response_schema: Type[T]) -> T:
+        """Extract and validate JSON payload against target Pydantic model."""
         clean_text = completion_text.strip()
         if "```json" in clean_text:
             clean_text = clean_text.split("```json")[1].split("```")[0].strip()

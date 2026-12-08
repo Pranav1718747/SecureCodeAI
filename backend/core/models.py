@@ -80,6 +80,40 @@ class ZipUpload(TimeStampedModel):
 # ---------------------------------------------------------------------------
 
 class Scan(TimeStampedModel):
+    STATUS_CHOICES = [
+        ('QUEUED', 'Queued'),
+        ('IN_PROGRESS', 'In Progress'),
+        ('COMPLETED', 'Completed'),
+        ('PARTIAL_SUCCESS', 'Partial Success'),
+        ('FAILED', 'Failed'),
+        ('CANCELLED', 'Cancelled'),
+        ('ARCHIVED', 'Archived'),
+    ]
+
+    STAGE_CHOICES = [
+        ('QUEUED', 'Queued'),
+        ('CLONING', 'Cloning'),
+        ('ANALYZING', 'Analyzing'),
+        ('STATIC_SCANNING', 'Static Scanning'),
+        ('FINDINGS_AGGREGATION', 'Findings Aggregation'),
+        ('WORKFLOW_PLANNING', 'Workflow Planning'),
+        ('AI_ANALYSIS', 'AI Analysis'),
+        ('FINALIZING', 'Finalizing'),
+        ('COMPLETED', 'Completed'),
+        ('PARTIAL_SUCCESS', 'Partial Success'),
+        ('FAILED', 'Failed'),
+        ('CANCELLED', 'Cancelled'),
+    ]
+
+    AI_STATUS_CHOICES = [
+        ('PENDING', 'Pending'),
+        ('RUNNING', 'Running'),
+        ('COMPLETED', 'Completed'),
+        ('DEGRADED', 'Degraded'),
+        ('FAILED', 'Failed'),
+        ('SKIPPED', 'Skipped'),
+    ]
+
     repository = models.ForeignKey(Repository, on_delete=models.CASCADE, related_name='scans')
     triggered_by = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, blank=True)
     trigger_source = models.CharField(
@@ -97,13 +131,29 @@ class Scan(TimeStampedModel):
     status = models.CharField(
         max_length=20,
         default='QUEUED',
-        choices=[
-            ('QUEUED', 'Queued'),
-            ('IN_PROGRESS', 'In Progress'),
-            ('COMPLETED', 'Completed'),
-            ('FAILED', 'Failed')
-        ]
+        choices=STATUS_CHOICES,
     )
+    current_stage = models.CharField(
+        max_length=32,
+        default='QUEUED',
+        choices=STAGE_CHOICES,
+    )
+    stage_label = models.CharField(max_length=100, default='Queued')
+    progress_pct = models.FloatField(default=0.0)
+    processed_files = models.IntegerField(default=0)
+    total_files = models.IntegerField(default=0)
+    ai_status = models.CharField(
+        max_length=20,
+        default='PENDING',
+        choices=AI_STATUS_CHOICES,
+    )
+    ai_provider = models.CharField(max_length=50, null=True, blank=True)
+    ai_model = models.CharField(max_length=100, null=True, blank=True)
+    ai_error = models.TextField(null=True, blank=True)
+    task_id = models.CharField(max_length=255, null=True, blank=True)
+    stage_timestamps = models.JSONField(default=dict, blank=True)
+    analysis_metadata = models.JSONField(default=dict, blank=True)
+    last_heartbeat_at = models.DateTimeField(null=True, blank=True)
     started_at = models.DateTimeField(null=True, blank=True)
     completed_at = models.DateTimeField(null=True, blank=True)
     total_vulnerabilities = models.IntegerField(default=0)

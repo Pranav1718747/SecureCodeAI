@@ -24,5 +24,10 @@ export const scanService = {
   getVulnerabilities: async (scanId: string): Promise<PaginatedResponse<Vulnerability>> => {
     const response = await api.get<PaginatedResponse<Vulnerability>>(`/reviews/vulnerabilities/?scan_id=${scanId}`);
     return response.data;
+  },
+
+  cancelScan: async (scanId: string): Promise<Scan> => {
+    const response = await api.post<Scan>(`/reviews/scans/${scanId}/cancel/`);
+    return response.data;
   }
 };

@@ -28,7 +28,7 @@ export const ScanDetailsDrawer: React.FC<ScanDetailsDrawerProps> = ({
 
   if (!isOpen || !scan) return null;
 
-  const isCompleted = scan.status === 'COMPLETED';
+  const isCompleted = scan.status === 'COMPLETED' || scan.status === 'PARTIAL_SUCCESS';
 
   return (
     <AnimatePresence>

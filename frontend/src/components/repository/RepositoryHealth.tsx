@@ -8,7 +8,7 @@ interface RepositoryHealthProps {
 }
 
 export const RepositoryHealth: React.FC<RepositoryHealthProps> = ({ scans }) => {
-  const latestCompletedScan = scans.find((s) => s.status === 'COMPLETED');
+  const latestCompletedScan = scans.find((s) => s.status === 'COMPLETED' || s.status === 'PARTIAL_SUCCESS');
 
   const total = latestCompletedScan?.total_vulnerabilities || 0;
 

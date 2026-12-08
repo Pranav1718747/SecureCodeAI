@@ -18,6 +18,16 @@ class ScanStatusConsumer(AsyncWebsocketConsumer):
         return {
             'id': str(scan.id),
             'status': scan.status,
+            'current_stage': scan.current_stage,
+            'stage': scan.stage_label,
+            'stage_label': scan.stage_label,
+            'progress_pct': scan.progress_pct,
+            'progress': {
+                'processed_files': scan.processed_files,
+                'total_files': scan.total_files,
+            },
+            'ai_status': scan.ai_status,
+            'ai_error': scan.ai_error,
             'total_vulnerabilities': scan.total_vulnerabilities,
             'error_message': scan.error_message,
         }

@@ -11,6 +11,9 @@ interface AgentStep {
 }
 
 export const AgentFlow: React.FC<{ currentStatus?: string }> = ({ currentStatus }) => {
+  const isTerminalDone = currentStatus === 'COMPLETED' || currentStatus === 'PARTIAL_SUCCESS';
+  const isTerminalFail = currentStatus === 'FAILED' || currentStatus === 'CANCELLED';
+
   const steps: AgentStep[] = [
     {
       id: 'clone',
@@ -22,19 +25,26 @@ export const AgentFlow: React.FC<{ currentStatus?: string }> = ({ currentStatus 
       id: 'detect',
       label: 'Heuristic Detection',
       icon: ShieldAlert,
-      status: currentStatus === 'IN_PROGRESS' ? 'ACTIVE' : (currentStatus === 'COMPLETED' ? 'COMPLETED' : 'PENDING'),
+      status: currentStatus === 'IN_PROGRESS' ? 'ACTIVE' : (isTerminalDone ? 'COMPLETED' : 'PENDING'),
     },
     {
       id: 'critic',
       label: 'AI Critic Verification',
       icon: BrainCircuit,
-      status: currentStatus === 'IN_PROGRESS' ? 'ACTIVE' : (currentStatus === 'COMPLETED' ? 'COMPLETED' : 'PENDING'),
+      status:
+        currentStatus === 'IN_PROGRESS'
+          ? 'ACTIVE'
+          : currentStatus === 'COMPLETED'
+          ? 'COMPLETED'
+          : isTerminalFail || currentStatus === 'PARTIAL_SUCCESS'
+          ? 'FAILED'
+          : 'PENDING',
     },
     {
       id: 'patch',
       label: 'Patch Generation',
       icon: GitCommit,
-      status: currentStatus === 'COMPLETED' ? 'COMPLETED' : 'PENDING',
+      status: isTerminalDone ? 'COMPLETED' : 'PENDING',
     }
   ];
 
