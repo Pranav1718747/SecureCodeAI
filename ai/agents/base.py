@@ -30,9 +30,15 @@ _NON_RETRYABLE_TYPES = (
     json.JSONDecodeError,
 )
 
-_NON_RETRYABLE_ERROR_NAMES = {"AuthenticationError", "PermissionDeniedError", "BadRequestError"}
+_NON_RETRYABLE_ERROR_NAMES = {
+    "AuthenticationError",
+    "PermissionDeniedError",
+    "BadRequestError",
+    "NotFoundError",
+}
 _RETRYABLE_ERROR_NAMES = {"RateLimitError", "APIConnectionError", "APITimeoutError", "InternalServerError"}
 _RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
+DEFAULT_GROQ_MODEL = "qwen/qwen3.8-27b"
 
 
 class _ProviderHTTPStatusError(Exception):
@@ -99,6 +105,37 @@ def _is_quota_message(msg: str) -> bool:
     )
 
 
+def _extract_provider_error_details(exc: Exception) -> dict[str, Any]:
+    """Safely extract provider HTTP metadata without exposing credentials or headers."""
+    status_code = _extract_status_code(exc)
+    body = getattr(exc, "body", None)
+    resp = getattr(exc, "response", None)
+    if body is None and resp is not None:
+        try:
+            body = resp.json()
+        except Exception:
+            body = None
+
+    err_obj = body.get("error") if isinstance(body, dict) and isinstance(body.get("error"), dict) else {}
+    provider_type = str(err_obj.get("type") or "")
+    provider_code = str(err_obj.get("code") or "")
+    provider_msg = redact_secrets(str(err_obj.get("message") or str(exc)))
+
+    headers = getattr(exc, "headers", None) or (getattr(resp, "headers", None) if resp is not None else None) or {}
+    request_id = headers.get("x-request-id") or headers.get("X-Request-Id") or headers.get("groq-request-id")
+    req = getattr(exc, "request", None) or (getattr(resp, "request", None) if resp is not None else None)
+    endpoint = str(getattr(req, "url", "") or "")
+
+    return {
+        "http_status": status_code,
+        "provider_error_type": provider_type,
+        "provider_error_code": provider_code,
+        "provider_message": provider_msg,
+        "endpoint": endpoint,
+        "provider_request_id": str(request_id) if request_id else None,
+    }
+
+
 def _is_retryable(exc: Exception) -> bool:
     """Return True if the exception is transient and bounded retries may succeed."""
     if isinstance(exc, _NON_RETRYABLE_TYPES):
@@ -109,9 +146,7 @@ def _is_retryable(exc: Exception) -> bool:
         return False
 
     status_code = _extract_status_code(exc)
-    if status_code == 402:
-        return False
-    if status_code in (400, 401, 403, 413):
+    if status_code in (400, 401, 402, 403, 404, 413):
         return False
     if _is_quota_message(str(exc)) or _is_context_overflow_message(str(exc)):
         return False
@@ -127,36 +162,50 @@ def _is_retryable(exc: Exception) -> bool:
     return True
 
 
-def _classify_error(exc: Exception, provider: str = "groq") -> tuple[str, str]:
-    """Classify an LLM exception into (error_code, safe_human_message)."""
+def _classify_error(exc: Exception, provider: str = "groq", model_id: Optional[str] = None) -> tuple[str, str, dict[str, Any]]:
+    """Classify an LLM exception into (error_code, safe_human_message, structured_details)."""
     exc_name = type(exc).__name__
-    status_code = _extract_status_code(exc)
-    safe_err = redact_secrets(str(exc))
+    details = _extract_provider_error_details(exc)
+    status_code = details["http_status"]
+    safe_err = details["provider_message"]
+    provider_code = details["provider_error_code"]
     provider_label = "OpenRouter" if provider == "openrouter" else "Groq"
 
     if isinstance(exc, ValueError) and ("API_KEY" in safe_err or "missing" in safe_err.lower()):
         if "Empty completion" in safe_err:
-            return "MALFORMED_RESPONSE", f"{provider_label} returned an empty response."
-        return "MISSING_API_KEY", safe_err
+            return "MALFORMED_RESPONSE", f"{provider_label} returned an empty response.", details
+        return "MISSING_API_KEY", safe_err, details
     if exc_name in ("AuthenticationError", "PermissionDeniedError") or status_code in (401, 403):
-        return "INVALID_API_KEY", f"{provider_label} authentication failed (invalid or unauthorized API key)."
+        return "INVALID_API_KEY", f"{provider_label} authentication failed (invalid or unauthorized API key).", details
     if status_code == 402 or _is_quota_message(safe_err):
-        return "INSUFFICIENT_QUOTA", f"{provider_label} account quota or credits exhausted."
+        return "INSUFFICIENT_QUOTA", f"{provider_label} account quota or credits exhausted.", details
+    if exc_name == "NotFoundError" or status_code == 404 or provider_code == "model_not_found":
+        if provider_code == "model_not_found" or "model" in safe_err.lower():
+            return (
+                "MODEL_NOT_FOUND",
+                f"{provider_label} model '{model_id or 'unknown'}' unavailable (HTTP 404): {safe_err[:180]}",
+                details,
+            )
+        return (
+            "RESOURCE_NOT_FOUND",
+            f"{provider_label} endpoint returned HTTP 404: {safe_err[:180]}",
+            details,
+        )
     if _is_context_overflow_message(safe_err) or status_code == 413:
-        return "CONTEXT_OVERFLOW", f"{provider_label} prompt exceeded model context window."
+        return "CONTEXT_OVERFLOW", f"{provider_label} prompt exceeded model context window.", details
     if exc_name == "RateLimitError" or status_code == 429:
-        return "RATE_LIMIT", f"{provider_label} API rate limit exceeded. Retrying or falling back."
+        return "RATE_LIMIT", f"{provider_label} API rate limit exceeded. Retrying or falling back.", details
     if status_code in (500, 502, 503, 504) or exc_name == "InternalServerError":
-        return "PROVIDER_UNAVAILABLE", f"{provider_label} service temporarily unavailable (HTTP {status_code or 503})."
+        return "PROVIDER_UNAVAILABLE", f"{provider_label} service temporarily unavailable (HTTP {status_code or 503}).", details
     if exc_name == "APITimeoutError" or isinstance(exc, (TimeoutError, httpx.TimeoutException)):
-        return "TIMEOUT", f"{provider_label} API request timed out."
+        return "TIMEOUT", f"{provider_label} API request timed out.", details
     if exc_name == "APIConnectionError" or isinstance(exc, (ConnectionError, httpx.ConnectError, httpx.NetworkError)):
-        return "CONNECTION_ERROR", f"Unable to reach {provider_label} API due to a network/connection error."
+        return "CONNECTION_ERROR", f"Unable to reach {provider_label} API due to a network/connection error.", details
     if isinstance(exc, (json.JSONDecodeError, ValidationError)):
-        return "MALFORMED_RESPONSE", "Model returned malformed or schema-invalid JSON output."
+        return "MALFORMED_RESPONSE", "Model returned malformed or schema-invalid JSON output.", details
     if exc_name == "BadRequestError" or status_code == 400:
-        return "BAD_REQUEST", f"{provider_label} API rejected request: {safe_err[:200]}"
-    return "API_ERROR", safe_err[:250] or exc_name
+        return "BAD_REQUEST", f"{provider_label} API rejected request: {safe_err[:200]}", details
+    return "API_ERROR", safe_err[:250] or exc_name, details
 
 
 class AgentInvocationError(Exception):
@@ -281,15 +330,19 @@ class BaseAgent(ABC):
 
     @property
     def model_id(self) -> str:
-        env_model = os.environ.get("LLM_MODEL_ID", "").strip()
-        if env_model:
-            return env_model
+        if self._explicit_model_id:
+            return self._explicit_model_id
         if self.provider == "openrouter":
             or_model = os.environ.get("OPENROUTER_MODEL_ID", "").strip()
             if or_model:
                 return or_model
-            return "meta-llama/llama-3.1-8b-instruct:free"
-        return self._explicit_model_id or "llama-3.1-8b-instant"
+            env_model = os.environ.get("LLM_MODEL_ID", "").strip()
+            return env_model or "meta-llama/llama-3.1-8b-instruct:free"
+        groq_model = os.environ.get("GROQ_MODEL", "").strip()
+        if groq_model:
+            return groq_model
+        env_model = os.environ.get("LLM_MODEL_ID", "").strip()
+        return env_model or DEFAULT_GROQ_MODEL
 
     @property
     def client(self) -> Any:
@@ -454,7 +507,9 @@ class BaseAgent(ABC):
             except Exception as e:
                 last_exception = e
                 latency_ms = round((time.monotonic() - attempt_start) * 1000)
-                error_code, safe_msg = _classify_error(e, provider=active_provider)
+                error_code, safe_msg, err_details = _classify_error(
+                    e, provider=active_provider, model_id=active_model
+                )
 
                 if not _is_retryable(e):
                     log.error(
@@ -465,6 +520,15 @@ class BaseAgent(ABC):
                         error_code=error_code,
                         error=safe_msg,
                         error_type=type(e).__name__,
+                        http_status=err_details.get("http_status"),
+                        provider_error_type=err_details.get("provider_error_type"),
+                        provider_error_code=err_details.get("provider_error_code"),
+                        endpoint=err_details.get("endpoint") or (
+                            "https://api.groq.com/openai/v1/chat/completions"
+                            if active_provider == "groq"
+                            else os.environ.get("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1")
+                        ),
+                        provider_request_id=err_details.get("provider_request_id"),
                         duration_ms=latency_ms,
                         latency_ms=latency_ms,
                         status="FAILED",
@@ -487,6 +551,8 @@ class BaseAgent(ABC):
                     error_code=error_code,
                     error=safe_msg,
                     error_type=type(e).__name__,
+                    http_status=err_details.get("http_status"),
+                    provider_error_code=err_details.get("provider_error_code"),
                     next_retry_delay=sleep_delay if attempt < max_retries else None,
                     duration_ms=latency_ms,
                     latency_ms=latency_ms,
@@ -498,10 +564,10 @@ class BaseAgent(ABC):
                 delay *= backoff_factor
 
         total_latency = round((time.monotonic() - start_time) * 1000)
-        final_code, final_msg = (
-            _classify_error(last_exception, provider=active_provider)
+        final_code, final_msg, final_details = (
+            _classify_error(last_exception, provider=active_provider, model_id=active_model)
             if last_exception
-            else ("API_ERROR", "Unknown error")
+            else ("API_ERROR", "Unknown error", {})
         )
         log.error(
             "agent_invocation.failed_all_retries",
@@ -510,6 +576,8 @@ class BaseAgent(ABC):
             retry_count=attempts_made,
             error_code=final_code,
             error=final_msg,
+            http_status=final_details.get("http_status"),
+            provider_error_code=final_details.get("provider_error_code"),
             duration_ms=total_latency,
             total_latency_ms=total_latency,
             status="FAILED",

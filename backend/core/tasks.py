@@ -28,7 +28,7 @@ logger = structlog.get_logger(__name__)
 # 1. Scanning & Analysis Tasks
 # ---------------------------------------------------------------------------
 
-@shared_task(bind=True, soft_time_limit=240, time_limit=300)
+@shared_task(bind=True, max_retries=0, soft_time_limit=240, time_limit=300)
 def execute_langgraph_scan(self, scan_id):
     """Orchestrates end-to-end repository security scanning and AI analysis."""
     task_id = getattr(self.request, "id", None)

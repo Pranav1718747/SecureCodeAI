@@ -513,3 +513,56 @@ class ScanAIWorkflowAndResilienceTestCase(TestCase):
         with patch("channels.layers.get_channel_layer", return_value=mock_layer), \
              patch("core.services.notifier.WS_NOTIFY_TIMEOUT_SECONDS", 0.05):
             WebSocketNotifier().publish_progress("scan-1", "AI Analysis", 80)
+
+    def test_groq_404_model_not_found_stops_immediately_without_retries(self):
+        """HTTP 404 model_not_found classifies as MODEL_NOT_FOUND, performs zero retries, and halts remaining batches."""
+        import os
+        from unittest.mock import MagicMock, patch
+        from ai.agents.orchestrator import ScanOrchestrator
+
+        class NotFoundError(Exception):
+            status_code = 404
+            body = {
+                "error": {
+                    "message": "The model `llama-3.1-8b-instant` does not exist or you do not have access to it.",
+                    "type": "invalid_request_error",
+                    "code": "model_not_found",
+                }
+            }
+
+        # Multiple batches (6 files) to ensure batch loop halts after first 404 instead of repeating every 2s
+        sample_files = {f"mod_{i}.py": f"x_{i} = {i}\n" for i in range(6)}
+        scan = Scan.objects.create(repository=self.repo, triggered_by=self.user, status="QUEUED")
+        orchestrator = ScanOrchestrator()
+        service, stages, created_dirs = self._make_orchestration_service(sample_files, orchestrator)
+
+        with patch.dict("os.environ", {"GROQ_API_KEY": "gsk_valid_key_123456", "GROQ_MODEL": "llama-3.1-8b-instant"}):
+            mock_client = MagicMock()
+            mock_client.chat.completions.create.side_effect = NotFoundError("404 model_not_found")
+            orchestrator.stream_agent.security_agent._groq_client = mock_client
+            service.execute_scan(str(scan.id))
+
+        scan.refresh_from_db()
+        self.assertEqual(scan.status, "FAILED")
+        self.assertEqual(scan.progress_pct, 100.0)
+        self.assertIn("MODEL_NOT_FOUND", scan.error_message)
+        self.assertEqual(mock_client.chat.completions.create.call_count, 1)
+        self.assertIn("Cleaning Up", stages)
+        self.assertFalse(os.path.exists(created_dirs[0]))
+
+    def test_groq_model_env_resolution_order(self):
+        """BaseAgent resolves GROQ_MODEL -> LLM_MODEL_ID -> qwen/qwen3.8-27b cleanly."""
+        from unittest.mock import patch
+        from ai.security.agent import SecurityAgent
+
+        with patch.dict("os.environ", {"GROQ_MODEL": "openai/gpt-oss-20b", "LLM_MODEL_ID": "ignored-model"}):
+            agent = SecurityAgent()
+            self.assertEqual(agent.model_id, "openai/gpt-oss-20b")
+
+        with patch.dict("os.environ", {"GROQ_MODEL": "", "LLM_MODEL_ID": "qwen/qwen3.8-27b"}):
+            agent = SecurityAgent()
+            self.assertEqual(agent.model_id, "qwen/qwen3.8-27b")
+
+        with patch.dict("os.environ", {"GROQ_MODEL": "", "LLM_MODEL_ID": ""}):
+            agent = SecurityAgent()
+            self.assertEqual(agent.model_id, "qwen/qwen3.8-27b")

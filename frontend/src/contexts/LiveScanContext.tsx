@@ -96,6 +96,7 @@ export const LiveScanProvider = ({ scanId, children }: { scanId: string; childre
     setLocalError(null);
     setCurrentFile(null);
     setStage(resolveCanonicalStageLabel(canonicalScan));
+    setCurrentScanner(resolveCanonicalStageLabel(canonicalScan));
     setBackendProgressPct(deriveScanProgressPct(canonicalScan));
     setProgress({
       processed_files: canonicalScan?.processed_files || 0,
@@ -330,7 +331,11 @@ export const LiveScanProvider = ({ scanId, children }: { scanId: string; childre
 
     // WebSocket real-time channel (optional accelerator; HTTP polling remains authoritative)
     const wsProtocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const rawWsHost = import.meta.env.VITE_WS_HOST || '127.0.0.1:8000';
+    const rawWsHost =
+      import.meta.env.VITE_WS_HOST ||
+      import.meta.env.VITE_API_BASE_URL ||
+      window.location.host ||
+      '127.0.0.1:8000';
     const wsHost = rawWsHost.replace(/^https?:\/\//, '').replace(/\/+$/, '');
     ws = new WebSocket(`${wsProtocol}//${wsHost}/ws/scans/${scanId}/`);
 

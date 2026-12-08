@@ -38,7 +38,7 @@ class PatchResponse(BaseModel):
 class PatchAgent(BaseAgent):
     """AI Agent responsible for generating security remediations."""
 
-    def __init__(self, model_id: str = "llama-3.3-70b-versatile"):
+    def __init__(self, model_id: str = None):
         super().__init__(model_id=model_id, temperature=0.1)
 
     def generate_patch(

@@ -22,7 +22,7 @@ class CriticAgent(BaseAgent):
 
     def __init__(
         self,
-        model_id: str = "llama-3.1-8b-instant",
+        model_id: str = None,
         temperature: float = 0.0,
         region_name: str = "us-east-1",
     ) -> None:

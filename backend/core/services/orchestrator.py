@@ -26,7 +26,7 @@ from core.services.state_machine import (
 
 logger = structlog.get_logger(__name__)
 
-STALE_IN_PROGRESS_MINUTES = 4
+STALE_IN_PROGRESS_MINUTES = 12
 STALE_HEARTBEAT_SECONDS = 90
 STALE_QUEUED_MINUTES = 2
 AI_WALL_CLOCK_BUDGET_SECONDS = float(os.environ.get("AI_WALL_CLOCK_BUDGET_SECONDS", "150"))
@@ -194,7 +194,11 @@ class ScanOrchestrationService:
         ai_provider_val: Optional[str] = os.environ.get("LLM_PROVIDER") or (
             "openrouter" if os.environ.get("OPENROUTER_API_KEY") and not os.environ.get("GROQ_API_KEY") else "groq"
         )
-        ai_model_val: Optional[str] = os.environ.get("LLM_MODEL_ID") or None
+        ai_model_val: Optional[str] = (
+            os.environ.get("OPENROUTER_MODEL_ID") or os.environ.get("LLM_MODEL_ID") or "meta-llama/llama-3.1-8b-instruct:free"
+            if ai_provider_val == "openrouter"
+            else os.environ.get("GROQ_MODEL") or os.environ.get("LLM_MODEL_ID") or "qwen/qwen3.8-27b"
+        )
         metadata_summary: dict = dict(scan.analysis_metadata or {})
         deterministic_findings_saved = 0
         scan_start_mono = time.monotonic()
@@ -368,7 +372,8 @@ class ScanOrchestrationService:
 
             if final_state.errors:
                 fatal_errs = [
-                    e for e in final_state.errors if e.error_code in ("MISSING_API_KEY", "INVALID_API_KEY", "INSUFFICIENT_QUOTA")
+                    e for e in final_state.errors
+                    if e.error_code in ("MISSING_API_KEY", "INVALID_API_KEY", "INSUFFICIENT_QUOTA", "MODEL_NOT_FOUND", "RESOURCE_NOT_FOUND")
                 ]
                 first_err = fatal_errs[0] if fatal_errs else final_state.errors[0]
                 safe_msg = redact_secrets(first_err.message)

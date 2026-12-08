@@ -315,7 +315,20 @@ if not DEBUG and not _COLLECTING_STATIC and not CORS_ALLOWED_ORIGINS:
 CSRF_TRUSTED_ORIGINS = [origin for origin in CORS_ALLOWED_ORIGINS if origin.startswith("http")]
 
 # --- Redis & Celery (Kept independent from Django LocMemCache throttling) ---
-REDIS_URL = os.environ.get("REDIS_URL", "redis://localhost:6379/0")
+REDIS_URL = os.environ.get("REDIS_URL", "redis://localhost:6379/0").strip()
+if not DEBUG and not TESTING and not _COLLECTING_STATIC:
+    if not REDIS_URL or not REDIS_URL.startswith(("redis://", "rediss://")):
+        raise ImproperlyConfigured("REDIS_URL environment variable must be a valid redis:// or rediss:// URL in production.")
+
+# Validate AI provider configuration safely without logging secrets
+GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "").strip()
+OPENROUTER_API_KEY = os.environ.get("OPENROUTER_API_KEY", "").strip()
+GROQ_MODEL = os.environ.get("GROQ_MODEL", os.environ.get("LLM_MODEL_ID", "qwen/qwen3.8-27b")).strip()
+if not DEBUG and not TESTING and not _COLLECTING_STATIC and not GROQ_API_KEY and not OPENROUTER_API_KEY:
+    import logging as _stdlib_logging
+    _stdlib_logging.getLogger(__name__).warning(
+        "STARTUP WARNING: Neither GROQ_API_KEY nor OPENROUTER_API_KEY is set; scans will retain deterministic findings and mark AI analysis unavailable."
+    )
 CELERY_BROKER_URL = os.environ.get("CELERY_BROKER_URL", REDIS_URL)
 CELERY_RESULT_BACKEND = os.environ.get("CELERY_RESULT_BACKEND", REDIS_URL)
 CELERY_ACCEPT_CONTENT = ["json"]
