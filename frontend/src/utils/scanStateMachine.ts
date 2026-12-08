@@ -17,7 +17,7 @@ const STAGE_PROGRESS_DEFAULTS: Record<string, number> = {
   QUEUED: 0,
   CLONING: 5,
   ANALYZING: 15,
-  STATIC_SCANNING: 40,
+  STATIC_SCANNING: 30,
   FINDINGS_AGGREGATION: 60,
   WORKFLOW_PLANNING: 65,
   AI_ANALYSIS: 65,
@@ -75,6 +75,10 @@ export const deriveScanProgressPct = (scan?: Partial<Scan> | null): number => {
   }
 
   const stage = scan.current_stage || scan.status || 'QUEUED';
+  if (stage === 'STATIC_SCANNING' && scan.total_files && scan.total_files > 0) {
+    const ratio = Math.max(0, Math.min(1, (scan.processed_files || 0) / scan.total_files));
+    return Math.round(30 + ratio * 25);
+  }
   if (stage === 'AI_ANALYSIS' && scan.total_files && scan.total_files > 0) {
     const ratio = Math.max(0, Math.min(1, (scan.processed_files || 0) / scan.total_files));
     return Math.round(65 + ratio * 30);

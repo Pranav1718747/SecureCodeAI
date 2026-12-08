@@ -36,6 +36,7 @@ export interface LiveScanContextType {
   currentFolder: string;
   currentScanner: string;
   aiStatus: string;
+  stageTimestamps?: Record<string, { label?: string; started_at?: string; completed_at?: string; duration_ms?: number; status?: string }>;
   errorMessage: string | null;
   wsConnected: boolean;
   vulnerabilities: Vulnerability[];
@@ -128,6 +129,16 @@ export const LiveScanProvider = ({ scanId, children }: { scanId: string; childre
         processed_files: canonicalScan.processed_files || 0,
         total_files: canonicalScan.total_files,
       });
+    }
+
+    const metaFile = canonicalScan.analysis_metadata?.current_file;
+    if (metaFile) {
+      setCurrentFile(metaFile);
+    } else if (
+      canonicalScan.current_stage === 'FINDINGS_AGGREGATION' ||
+      isTerminalScanStatus(canonicalScan.status)
+    ) {
+      setCurrentFile(null);
     }
 
     if (canonicalScan.current_stage === 'AI_ANALYSIS' && canonicalScan.ai_status === 'RUNNING') {
@@ -519,6 +530,7 @@ export const LiveScanProvider = ({ scanId, children }: { scanId: string; childre
     currentFolder,
     currentScanner,
     aiStatus,
+    stageTimestamps: canonicalScan?.stage_timestamps,
     errorMessage,
     wsConnected,
     vulnerabilities,

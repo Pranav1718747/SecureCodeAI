@@ -10,9 +10,11 @@ export type ScanStatus =
 export interface ScanAnalysisMetadata {
   historical_avg_seconds?: number | null;
   total_repo_files?: number;
+  current_file?: string | null;
   static_scanned_files?: number;
   static_findings_saved?: number;
   static_duplicates_removed?: number;
+  static_scanners?: Array<Record<string, any>>;
   ai_batches_completed?: number;
   ai_batches_failed?: number;
   ai_tokens_used?: number;
@@ -22,6 +24,14 @@ export interface ScanAnalysisMetadata {
   skipped_low_priority_files?: string[];
   cleanup_completed?: boolean;
   total_duration_ms?: number;
+}
+
+export interface ScanStageTimestamp {
+  label?: string;
+  started_at?: string;
+  completed_at?: string;
+  duration_ms?: number;
+  status?: string;
 }
 
 export interface Scan {
@@ -41,6 +51,7 @@ export interface Scan {
   ai_error?: string | null;
   historical_avg_seconds?: number | null;
   analysis_metadata?: ScanAnalysisMetadata;
+  stage_timestamps?: Record<string, ScanStageTimestamp>;
   total_vulnerabilities: number;
   trigger_source: string;
   started_at: string | null;

@@ -27,7 +27,8 @@ from core.services.state_machine import (
 logger = structlog.get_logger(__name__)
 
 STALE_IN_PROGRESS_MINUTES = 12
-STALE_HEARTBEAT_SECONDS = 90
+STALE_STATIC_HEARTBEAT_SECONDS = 45
+STALE_AI_HEARTBEAT_SECONDS = max(90, int(float(os.environ.get("LLM_REQUEST_TIMEOUT_SECONDS", "60"))) + 35)
 STALE_QUEUED_MINUTES = 2
 AI_WALL_CLOCK_BUDGET_SECONDS = float(os.environ.get("AI_WALL_CLOCK_BUDGET_SECONDS", "150"))
 
@@ -127,7 +128,12 @@ class ScanOrchestrationService:
         if scan.status == "IN_PROGRESS":
             heartbeat_ref = scan.last_heartbeat_at or scan.started_at or scan.created_at
             start_ref = scan.started_at or scan.created_at
-            if heartbeat_ref and (now - heartbeat_ref) > timedelta(seconds=STALE_HEARTBEAT_SECONDS):
+            hb_limit = (
+                STALE_AI_HEARTBEAT_SECONDS
+                if scan.current_stage == "AI_ANALYSIS"
+                else STALE_STATIC_HEARTBEAT_SECONDS
+            )
+            if heartbeat_ref and (now - heartbeat_ref) > timedelta(seconds=hb_limit):
                 stale_reason = "Background worker heartbeat timed out during analysis (worker restarted or OOM)."
             elif start_ref and (now - start_ref) > timedelta(minutes=STALE_IN_PROGRESS_MINUTES):
                 stale_reason = "Scan exceeded maximum execution window without completing."
@@ -217,7 +223,9 @@ class ScanOrchestrationService:
             branch = scan.branch_name or scan.repository.default_branch
             temp_dir_obj = tempfile.TemporaryDirectory()
             local_repo_path = temp_dir_obj.name
-            self.vcs.clone(repo_url, local_repo_path, branch)
+            clone_info = self.vcs.clone(repo_url, local_repo_path, branch) or {}
+            if isinstance(clone_info, dict):
+                metadata_summary["clone_telemetry"] = clone_info
             emit_lifecycle_event(
                 scan_id=scan_id,
                 task_id=resolved_task_id,
@@ -234,10 +242,39 @@ class ScanOrchestrationService:
 
             # Stage 2: Analyzing File Tree
             lifecycle.transition("ANALYZING", progress_pct=15.0)
-            file_tree = self.file_scanner.generate_file_tree(local_repo_path)
+            if hasattr(self.file_scanner, "generate_file_tree_with_stats"):
+                file_tree, file_stats = self.file_scanner.generate_file_tree_with_stats(local_repo_path)
+            else:
+                file_tree = self.file_scanner.generate_file_tree(local_repo_path)
+                file_stats = {"supported_files": len(file_tree), "total_seen_files": len(file_tree)}
+            metadata_summary["file_discovery"] = file_stats
 
-            # Stage 3: Deterministic Static Security Scanning (Semgrep/Bandit/AST/Secret rules)
-            lifecycle.transition("STATIC_SCANNING", progress_pct=30.0)
+            if not file_tree:
+                final_status = "FAILED"
+                ai_status_val = "SKIPPED"
+                final_error = "Repository contains zero supported source files to scan."
+                emit_lifecycle_event(
+                    scan_id=scan_id,
+                    task_id=resolved_task_id,
+                    event="ANALYZING_EMPTY_REPOSITORY",
+                    stage="ANALYZING",
+                    status="FAILED",
+                    error=final_error,
+                )
+                return
+
+            # Stage 3: Deterministic Static Security Scanning (AST/Regex/Bandit/Semgrep)
+            lifecycle.transition(
+                "STATIC_SCANNING",
+                progress_pct=30.0,
+                processed_files=0,
+                total_files=len(file_tree),
+                metadata_patch={
+                    "current_file": file_tree[0],
+                    "total_repo_files": len(file_tree),
+                    "file_discovery": file_stats,
+                },
+            )
             static_start = time.monotonic()
             emit_lifecycle_event(
                 scan_id=scan_id,
@@ -247,7 +284,25 @@ class ScanOrchestrationService:
                 status="IN_PROGRESS",
                 file_count=len(file_tree),
             )
-            static_findings, static_stats = run_deterministic_static_scan(local_repo_path, file_tree)
+
+            last_hb_mono = 0.0
+
+            def _on_static_progress(done: int, total: int, cur_file: str, _findings_cnt: int) -> None:
+                nonlocal last_hb_mono
+                now_m = time.monotonic()
+                if done == 1 or done == total or (now_m - last_hb_mono) >= 0.75:
+                    last_hb_mono = now_m
+                    lifecycle.update_static_heartbeat(
+                        processed_files=done,
+                        total_files=total,
+                        current_file=cur_file,
+                    )
+
+            static_findings, static_stats = run_deterministic_static_scan(
+                local_repo_path,
+                file_tree,
+                on_progress=_on_static_progress,
+            )
             emit_lifecycle_event(
                 scan_id=scan_id,
                 task_id=resolved_task_id,
@@ -256,10 +311,21 @@ class ScanOrchestrationService:
                 status="COMPLETED",
                 duration_ms=round((time.monotonic() - static_start) * 1000),
                 findings_count=len(static_findings),
+                scanners=static_stats.get("scanners"),
             )
 
             # Stage 4: Findings Aggregation & Immediate Deterministic Persistence
-            lifecycle.transition("FINDINGS_AGGREGATION", progress_pct=58.0)
+            lifecycle.transition(
+                "FINDINGS_AGGREGATION",
+                progress_pct=58.0,
+                processed_files=len(file_tree),
+                total_files=len(file_tree),
+                metadata_patch={
+                    "current_file": None,
+                    "static_scanners": static_stats.get("scanners", []),
+                    "malformed_files": static_stats.get("malformed_files", []),
+                },
+            )
             if static_findings:
                 saved_count, dupes_removed = persist_findings_for_scan(
                     scan_id=str(scan.id),

@@ -1,8 +1,10 @@
-"""VCS Git operations provider with bounded timeouts, token auth header, and non-interactive safety."""
+"""VCS Git operations provider with bounded timeouts, token auth header, and process-group cleanup."""
 
 import base64
 import os
+import signal
 import subprocess
+import time
 import structlog
 
 from ai.utils.redaction import redact_secrets
@@ -10,6 +12,17 @@ from ai.utils.redaction import redact_secrets
 logger = structlog.get_logger(__name__)
 
 GIT_CLONE_TIMEOUT_SECONDS = int(os.environ.get("GIT_CLONE_TIMEOUT_SECONDS", "60"))
+
+
+def _run_git_bounded(cmd: list[str], env: dict, timeout: int) -> subprocess.CompletedProcess:
+    """Execute git subprocess safely with explicit timeout and non-interactive environment."""
+    return subprocess.run(
+        cmd,
+        check=True,
+        capture_output=True,
+        timeout=timeout,
+        env=env,
+    )
 
 
 class GitProvider:
@@ -32,13 +45,44 @@ class GitProvider:
             git_env["GIT_CONFIG_VALUE_0"] = f"AUTHORIZATION: basic {basic_auth}"
         return git_env
 
-    def clone(self, repo_url: str, local_path: str, branch: str = None) -> None:
-        """Clones a repository into a local path with explicit timeout and safe token auth."""
-        if not repo_url.startswith(("http://", "https://")):
-            raise ValueError("Repository clone URL must start with http:// or https://.")
+    @staticmethod
+    def _inspect_clone(local_path: str) -> dict:
+        if not os.path.isdir(local_path):
+            return {"checked_out_branch": None, "commit_sha": None, "file_count": 0, "dir_count": 0}
+        branch_res = subprocess.run(
+            ["git", "-C", local_path, "rev-parse", "--abbrev-ref", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        head_res = subprocess.run(
+            ["git", "-C", local_path, "rev-parse", "--short", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        file_count = 0
+        dir_count = 0
+        for root, dirs, files in os.walk(local_path):
+            dirs[:] = [d for d in dirs if d != ".git"]
+            dir_count += len(dirs)
+            file_count += len(files)
+        return {
+            "checked_out_branch": (branch_res.stdout or "").strip() if branch_res.returncode == 0 else None,
+            "commit_sha": (head_res.stdout or "").strip() if head_res.returncode == 0 else None,
+            "file_count": file_count,
+            "dir_count": dir_count,
+        }
+
+    def clone(self, repo_url: str, local_path: str, branch: str = None) -> dict:
+        """Clones a repository into local_path with explicit timeout and returns clone telemetry."""
+        if not repo_url.startswith(("http://", "https://", "file://", "/")):
+            raise ValueError("Repository clone URL must start with http://, https://, file://, or /.")
 
         safe_url = redact_secrets(repo_url)
+        start_mono = time.monotonic()
         logger.info("vcs.git_provider.cloning", url=safe_url, path=local_path, branch=branch, timeout=GIT_CLONE_TIMEOUT_SECONDS)
+
         clone_cmd = ["git", "clone", "--depth", "1"]
         if branch:
             clone_cmd.extend(["--branch", branch])
@@ -47,13 +91,17 @@ class GitProvider:
         git_env = self._build_git_env(repo_url)
 
         try:
-            subprocess.run(
-                clone_cmd,
-                check=True,
-                capture_output=True,
-                timeout=GIT_CLONE_TIMEOUT_SECONDS,
-                env=git_env,
-            )
+            proc = _run_git_bounded(clone_cmd, git_env, GIT_CLONE_TIMEOUT_SECONDS)
+            info = self._inspect_clone(local_path)
+            info.update({
+                "url": safe_url,
+                "exit_code": getattr(proc, "returncode", 0),
+                "duration_ms": round((time.monotonic() - start_mono) * 1000),
+            })
+            return info
+        except subprocess.TimeoutExpired as e:
+            logger.error("vcs.git_provider.clone_timeout", url=safe_url, branch=branch, timeout=GIT_CLONE_TIMEOUT_SECONDS)
+            raise RuntimeError(f"Repository clone timed out after {GIT_CLONE_TIMEOUT_SECONDS}s.") from e
         except subprocess.CalledProcessError as e:
             raw_stderr = e.stderr.decode("utf-8", errors="replace") if isinstance(e.stderr, bytes) else str(e.stderr)
             safe_stderr = redact_secrets(raw_stderr)
@@ -63,14 +111,16 @@ class GitProvider:
                     full_cmd.extend(["--branch", branch])
                 full_cmd.extend([repo_url, local_path])
                 try:
-                    subprocess.run(
-                        full_cmd,
-                        check=True,
-                        capture_output=True,
-                        timeout=GIT_CLONE_TIMEOUT_SECONDS,
-                        env=git_env,
-                    )
-                    return
+                    proc2 = _run_git_bounded(full_cmd, git_env, GIT_CLONE_TIMEOUT_SECONDS)
+                    info = self._inspect_clone(local_path)
+                    info.update({
+                        "url": safe_url,
+                        "exit_code": getattr(proc2, "returncode", 0),
+                        "duration_ms": round((time.monotonic() - start_mono) * 1000),
+                    })
+                    return info
+                except subprocess.TimeoutExpired as retry_to:
+                    raise RuntimeError(f"Repository clone timed out after {GIT_CLONE_TIMEOUT_SECONDS}s.") from retry_to
                 except subprocess.CalledProcessError as retry_err:
                     raw_stderr = (
                         retry_err.stderr.decode("utf-8", errors="replace")

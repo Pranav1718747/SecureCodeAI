@@ -20,6 +20,7 @@ export const LiveScanDashboard: React.FC = () => {
     scanId,
     isLive,
     overallProgressPct,
+    progress,
     stage,
     status,
     aiStatus,
@@ -29,6 +30,7 @@ export const LiveScanDashboard: React.FC = () => {
     currentFile,
     currentFolder,
     currentScanner,
+    stageTimestamps,
     errorMessage,
     vulnerabilities,
   } = useLiveScan();
@@ -117,7 +119,13 @@ export const LiveScanDashboard: React.FC = () => {
         {/* Main Grid: Current File & Stream vs Scan Pipeline */}
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-6 items-stretch">
           <div className="lg:col-span-2 flex flex-col gap-6">
-            <CurrentFileCard currentFolder={currentFolder} currentFile={currentFile} />
+            <CurrentFileCard
+              currentFolder={currentFolder}
+              currentFile={currentFile}
+              totalFiles={progress.total_files}
+              processedFiles={progress.processed_files}
+              stage={stage}
+            />
             <div className="flex-1">
               <LiveFindingFeed vulnerabilities={vulnerabilities} />
             </div>
@@ -127,6 +135,7 @@ export const LiveScanDashboard: React.FC = () => {
               currentStage={stage}
               status={status}
               aiStatus={aiStatus}
+              stageTimestamps={stageTimestamps}
               errorMessage={errorMessage}
             />
           </div>

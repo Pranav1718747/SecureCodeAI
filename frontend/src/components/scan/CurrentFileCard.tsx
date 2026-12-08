@@ -5,12 +5,26 @@ import { FileCode2, FolderTree } from 'lucide-react';
 interface CurrentFileCardProps {
   currentFolder: string;
   currentFile: string | null;
+  totalFiles?: number;
+  processedFiles?: number;
+  stage?: string;
 }
 
 export const CurrentFileCard: React.FC<CurrentFileCardProps> = ({
   currentFolder,
   currentFile,
+  totalFiles = 0,
+  processedFiles = 0,
+  stage = '',
 }) => {
+  const displayTitle = currentFile
+    ? currentFile.split('/').pop()
+    : totalFiles > 0
+    ? `Scanning ${processedFiles}/${totalFiles} discovered files...`
+    : stage === 'Cloning Repository' || stage === 'Queued'
+    ? 'Preparing repository workspace...'
+    : 'Waiting for files...';
+
   return (
     <motion.div
       initial={{ opacity: 0, y: 10 }}
@@ -30,7 +44,7 @@ export const CurrentFileCard: React.FC<CurrentFileCardProps> = ({
             <div className="h-7 relative flex-1 overflow-hidden">
               <AnimatePresence mode="popLayout">
                 <motion.div
-                  key={currentFile || 'waiting'}
+                  key={currentFile || (totalFiles > 0 ? `files-${processedFiles}` : 'waiting')}
                   initial={{ opacity: 0, y: 10 }}
                   animate={{ opacity: 1, y: 0 }}
                   exit={{ opacity: 0, y: -10 }}
@@ -38,7 +52,7 @@ export const CurrentFileCard: React.FC<CurrentFileCardProps> = ({
                   className="absolute inset-0 flex items-center"
                 >
                   <span className="text-lg font-bold font-mono text-[#F8FAFC] truncate">
-                    {currentFile ? currentFile.split('/').pop() : 'Waiting for files...'}
+                    {displayTitle}
                   </span>
                 </motion.div>
               </AnimatePresence>

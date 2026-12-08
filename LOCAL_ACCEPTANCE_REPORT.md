@@ -1,80 +1,52 @@
-# SecureCodeAI Local End-to-End Repair & Acceptance Report
+# SecureCodeAI Forensic Phase-by-Phase Repair & Acceptance Report
 
-## 1. Git Branch & Scope Boundaries
-- **Branch:** `local-qa-mission` (main branch untouched; zero commits pushed to GitHub; zero Render deployments or production DB/env modifications).
-- **Local Services Orchestrated & Stopped Cleanly:**
-  - Redis (`localhost:6379`)
-  - Daphne ASGI (`127.0.0.1:8000`) with isolated `<scratch>/local_qa.sqlite3`
-  - Celery worker (`celery -A config worker -l INFO --pool=solo --without-gossip --without-mingle --without-heartbeat`)
-  - Vite frontend (`127.0.0.1:3000`)
-  - Disposable bare Git HTTP host (`127.0.0.1:9418/local-qa/vuln-test-repo.git`)
+## 1. Execution Boundaries
+- **Git Branch:** `local-qa-mission` (`main` untouched; zero pushes to GitHub; zero Render deployments).
+- **Secrets:** Strictly redacted across code, logs, tests, and this report; `.env` remains gitignored.
+- **Background Daemons:** Redis, Daphne (`127.0.0.1:8000`), Celery (`--pool=solo`), Vite (`127.0.0.1:3000`), bare Git HTTP host (`127.0.0.1:9418`), and headless Chromium CDP (`127.0.0.1:9229`) ran during live acceptance and were cleanly terminated on completion.
 
-## 2. Root Causes Identified
-1. **Model Configuration & Credit Tier Mismatch:**
-   - Verified `OPENROUTER_API_KEY` (`len: 73`) via `GET https://openrouter.ai/api/v1/auth/key` (`200 OK`): key is `is_free_tier: true` with ~290 remaining paid tokens. Paid `openai/gpt-4o-mini` passes minimal 64-token completion (`200 OK`) but rejects standard 2048-token requests with `HTTP 402 Payment Required`. `nvidia/nemotron-3.5-super-vl:free` (configured in local `.env`) is active and `$0` free-tier capable (`HTTP 200 OK`).
-   - Provider/model resolution logic was duplicated between `ai/agents/base.py` and `backend/core/services/orchestrator.py` without rejecting invalid `LLM_PROVIDER` values.
-2. **Fake Fallback Patch Leakage & Missing Diff Validation (`ai/patches/agent.py`, `backend/core/services/patcher.py`, `frontend/src/services/patchService.ts`):**
-   - `PatchAgent.generate_patch` returned a fabricated `# Fallback fixed code\npass` response (`"This is a fallback explanation due to an LLM invocation error."`) on LLM failures, and `patchService.ts` constructed synthetic `fallback-*` client patches on backend failure.
-   - `GitPatchService.generate_patch` did not reject empty diffs, prose explanations lacking unified diff hunks, wrong-file diffs, or no-op diffs.
-   - `GitPatchService.generate_patch` ignored `repo.clone_url` and `vulnerability.code_context` on Git-cloned repositories when `ZipUpload` was absent, sending only 1-line `vulnerability.snippet` to `PatchAgent`.
-3. **False Verification Success & Missing Isolated Worktree Checks (`backend/core/services/verifier.py`, `AIPatchTab.tsx`):**
-   - `AIPatchTab.tsx` hardcoded `Verification Status: Passed` whenever `patch.status !== 'REJECTED'` (even when validation had not run or diff was empty), and `PullRequestTab.tsx` hardcoded `"Verified Safe"`.
-   - `SandboxVerificationService.run_semgrep` returned a hardcoded `(True, "Semgrep passed", 0)`. Meanwhile the local Python 3.14 `semgrep` binary crashes on invocation without a local config (`pysemgrep` Traceback), which previously turned a CLI crash into a false `FAILED`/`REJECTED` result when invoked unguarded.
-   - Validation previously checked an unapplied code string (`ast.parse(response.patch)`) rather than cloning/seeding an isolated temporary Git worktree, testing `git apply --check`, compiling the full patched file, and comparing pre/post Bandit findings on touched lines.
-4. **Pull Request Pipeline Gaps (`backend/core/services/remediation.py`, `backend/core/views.py`, `frontend/src/pages/Review.tsx`):**
-   - `PatchApplicationService.apply_patch` did not verify `patch.status == 'VERIFIED'`, used raw line slicing (`lines[line_start-1:line_end]`) instead of `git apply`, and relied on `apply_pr` bypassing cloning/applying completely.
-   - `AIPatchTab.tsx` / `Review.tsx` shared one `error` state between patch generation and PR creation, causing `Back to Patch` to trigger `onGenerate()` and `Regenerate Patch` to hit cached `PatchViewSet.generate()` results.
-5. **Pydantic `ValidationError` & Semgrep Error Classification (`ai/agents/base.py`):**
-   - `ValidationError` (a `ValueError` subclass whose messages often contain `"missing"`) previously matched the `MISSING_API_KEY` branch before `MALFORMED_RESPONSE`. `408 TIMEOUT` and OpenRouter `404` `"No endpoints found"` were also misclassified or marked non-retryable.
+## 2. Root Causes of the `2cb13540` 30% Stuck Scan & `"Waiting for files..."` UI
+1. **Unreported File Count & Progress During `STATIC_SCANNING` (`backend/core/services/orchestrator.py`, `backend/core/services/state_machine.py`):**
+   - `ScanOrchestrationService.execute_scan` ran `file_tree = generate_file_tree(...)` at `ANALYZING` and transitioned to `STATIC_SCANNING` (`progress_pct=30.0`) without setting `total_files`, `processed_files`, or `current_file` (leaving `total_files=0` until `WORKFLOW_PLANNING`), and without rejecting empty (`0` supported file) repositories.
+2. **Monolithic Unbounded Static Scanner (`ai/security/detectors.py`, `backend/core/services/scanner.py`):**
+   - `FileScannerService` did not check NUL-byte binary files or symlink containment, and allowed arbitrary extensionless files while failing silently on empty repositories.
+   - `run_deterministic_static_scan` had no line-length clamping (ReDoS risk on long minified bundles), no per-file progress or heartbeat updates, no subprocess Bandit/Semgrep runner with process-group timeout/cleanup, and no scanner execution telemetry.
+3. **Frontend `"Waiting for files..."` & Stage Timeline Mismatch (`CurrentFileCard.tsx`, `LiveScanContext.tsx`, `StageTimeline.tsx`):**
+   - `CurrentFileCard.tsx` displayed `"Waiting for files..."` whenever `currentFile` was `null` even after `total_files > 0` were discovered.
+   - `LiveScanContext.tsx` did not sync `analysis_metadata.current_file` or `stage_timestamps` across REST polling/reloads.
+4. **Premature Heartbeat Race on 45s+ LLM Calls (`backend/core/services/orchestrator.py`):**
+   - A uniform `45s` `STALE_HEARTBEAT_SECONDS` caused `ScanViewSet.retrieve` polling to recover `AI_ANALYSIS` prematurely while `OpenRouter` (`LLM_REQUEST_TIMEOUT_SECONDS=60`) was actively completing. Split into `STALE_STATIC_HEARTBEAT_SECONDS = 45` and `STALE_AI_HEARTBEAT_SECONDS = max(90, LLM_REQUEST_TIMEOUT_SECONDS + 35)`.
 
-## 3. Exact Fixes Implemented & Files Changed
-- [ai/agents/base.py](file:///Users/pranav1718/Big%20One/pranav/SecureCode-AI/ai/agents/base.py): Added canonical `resolve_llm_provider()` / `resolve_llm_model()`, `:free` reasoning token cap (`max(self.max_tokens, 16384)` + `"reasoning": {"effort": "low"}`), `ValidationError` -> `MALFORMED_RESPONSE` ordering fix with redacted details, `403 ACCESS_DENIED`, `408` retryable `TIMEOUT`, and `"No endpoints found"` -> `MODEL_NOT_FOUND`.
-- [backend/core/services/orchestrator.py](file:///Users/pranav1718/Big%20One/pranav/SecureCode-AI/backend/core/services/orchestrator.py): Unified provider/model resolution on `resolve_llm_provider()` / `resolve_llm_model()`, added `ACCESS_DENIED` & `MALFORMED_RESPONSE` to prioritized fatal AI errors while keeping `PARTIAL_SUCCESS` (`ai_status="DEGRADED"`) when deterministic static findings exist.
-- [ai/patches/agent.py](file:///Users/pranav1718/Big%20One/pranav/SecureCode-AI/ai/patches/agent.py): Removed fake fallback patch generation (raises `AgentInvocationError` cleanly on LLM failure) and strengthened prompt instructions for DB placeholder consistency (`?` for `sqlite3`), coupled calls, and valid unified diffs.
-- [backend/core/services/patcher.py](file:///Users/pranav1718/Big%20One/pranav/SecureCode-AI/backend/core/services/patcher.py): Added `_normalize_unified_diff()`, `_validate_real_diff_payload()`, repo clone/`code_context` retrieval, metadata persistence (`provider`, `model_id`, `generation_status`, `generated_at`), immediate execution of `SandboxVerificationService.run_verification()`, and strict `VERIFIED` guard on PR creation.
-- [backend/core/services/verifier.py](file:///Users/pranav1718/Big%20One/pranav/SecureCode-AI/backend/core/services/verifier.py): Replaced snippet checks & fake `run_semgrep()` with isolated temporary Git worktree validation (`git apply --check && git apply`, `python3 -m py_compile` + `ast.parse`, diff-scoped `bandit -q -f json`, local `.semgrep.yml`-gated `semgrep`, `pytest` only when test files exist), persisting `VerificationRun` rows and structured `checks` with exact commands and exit codes; skipped tools remain strictly `NOT_RUN` (`None`).
-- [backend/core/services/remediation.py](file:///Users/pranav1718/Big%20One/pranav/SecureCode-AI/backend/core/services/remediation.py): Enforced `VERIFIED` & non-empty diff precondition, switched patch application strictly to `git apply --check && git apply`, used `http.https://github.com/.extraheader` instead of credential URLs, differentiated `401 GITHUB_AUTH_FAILED` / `403 GITHUB_PERMISSION_DENIED` / `GITHUB_REMOTE_REQUIRED`, and persisted `pull_request_url` only after GitHub API `201` (or existing open PR).
-- [backend/core/views.py](file:///Users/pranav1718/Big%20One/pranav/SecureCode-AI/backend/core/views.py): Excluded `REJECTED`/empty/legacy fallback patches from reuse, added `force` regeneration support, added `POST /api/v1/patches/{id}/verify/`, routed `apply_pr` through full `PatchApplicationService` + `PullRequestPreviewService`, and forwarded `metadata` cleanly.
-- [frontend/src/types/scan.ts](file:///Users/pranav1718/Big%20One/pranav/SecureCode-AI/frontend/src/types/scan.ts), [patchService.ts](file:///Users/pranav1718/Big%20One/pranav/SecureCode-AI/frontend/src/services/patchService.ts), [Review.tsx](file:///Users/pranav1718/Big%20One/pranav/SecureCode-AI/frontend/src/pages/Review.tsx), [AIPatchTab.tsx](file:///Users/pranav1718/Big%20One/pranav/SecureCode-AI/frontend/src/components/workspace/tabs/AIPatchTab.tsx), [ValidationTab.tsx](file:///Users/pranav1718/Big%20One/pranav/SecureCode-AI/frontend/src/components/workspace/tabs/ValidationTab.tsx), [PullRequestTab.tsx](file:///Users/pranav1718/Big%20One/pranav/SecureCode-AI/frontend/src/components/workspace/tabs/PullRequestTab.tsx): Removed client-side `fallback-*` synthesis and hardcoded `'Passed'`/`'Verified Safe'` labels; separated `generationError` vs `prError`; wired real `verifyPatch()` (`Run`/`Re-run Validation`), command output evidence rendering, `force` regeneration, and `sessionStorage` reload persistence.
-- [backend/core/tests.py](file:///Users/pranav1718/Big%20One/pranav/SecureCode-AI/backend/core/tests.py): Fixed broken mock schema in `test_openrouter_patch_agent_uses_openrouter_source` and added `test_openrouter_all_error_paths_and_malformed_outputs`, `test_patch_agent_and_patcher_reject_empty_invalid_and_unapplicable_diffs`, and `test_pr_pipeline_blocks_unverified_patches_and_reports_github_auth_failures`.
+## 3. Fixes Implemented Across Phases 1–8
+- **Phase 1 ([vcs.py](file:///Users/pranav1718/Big%20One/pranav/SecureCode-AI/backend/core/services/vcs.py)):** Added `TimeoutExpired` handling (`GIT_CLONE_TIMEOUT_SECONDS=60`) and `_inspect_clone()` returning `{checked_out_branch, commit_sha, file_count, dir_count, exit_code, duration_ms}` persisted in `analysis_metadata["clone_telemetry"]`.
+- **Phase 2 ([scanner.py](file:///Users/pranav1718/Big%20One/pranav/SecureCode-AI/backend/core/services/scanner.py)):** Added `generate_file_tree_with_stats()` skipping symlink dirs/files, out-of-root paths, >100KB files, lock/media/unknown extensions, and NUL-byte binaries; empty repos fail explicitly at `ANALYZING`.
+- **Phase 3 ([detectors.py](file:///Users/pranav1718/Big%20One/pranav/SecureCode-AI/ai/security/detectors.py), [state_machine.py](file:///Users/pranav1718/Big%20One/pranav/SecureCode-AI/backend/core/services/state_machine.py), [orchestrator.py](file:///Users/pranav1718/Big%20One/pranav/SecureCode-AI/backend/core/services/orchestrator.py)):** Added ReDoS-safe `MAX_SCAN_LINE_CHARS=2000` bounding, malformed-syntax tracking, bounded `bandit` & `.semgrep.yml`-gated `semgrep` subprocesses via `_run_bounded_scanner_subprocess()` (`start_new_session=True`, `os.killpg` on timeout), per-file `update_static_heartbeat()` (`30% -> 55%`), and full `static_scanners` telemetry persistence.
+- **Phases 4–8 & Frontend Progress ([base.py](file:///Users/pranav1718/Big%20One/pranav/SecureCode-AI/ai/agents/base.py), [agent.py](file:///Users/pranav1718/Big%20One/pranav/SecureCode-AI/ai/patches/agent.py), [patcher.py](file:///Users/pranav1718/Big%20One/pranav/SecureCode-AI/backend/core/services/patcher.py), [verifier.py](file:///Users/pranav1718/Big%20One/pranav/SecureCode-AI/backend/core/services/verifier.py), [remediation.py](file:///Users/pranav1718/Big%20One/pranav/SecureCode-AI/backend/core/services/remediation.py), [views.py](file:///Users/pranav1718/Big%20One/pranav/SecureCode-AI/backend/core/views.py), [LiveScanContext.tsx](file:///Users/pranav1718/Big%20One/pranav/SecureCode-AI/frontend/src/contexts/LiveScanContext.tsx), [CurrentFileCard.tsx](file:///Users/pranav1718/Big%20One/pranav/SecureCode-AI/frontend/src/components/scan/CurrentFileCard.tsx), [StageTimeline.tsx](file:///Users/pranav1718/Big%20One/pranav/SecureCode-AI/frontend/src/components/scan/StageTimeline.tsx), [AIPatchTab.tsx](file:///Users/pranav1718/Big%20One/pranav/SecureCode-AI/frontend/src/components/workspace/tabs/AIPatchTab.tsx), [ValidationTab.tsx](file:///Users/pranav1718/Big%20One/pranav/SecureCode-AI/frontend/src/components/workspace/tabs/ValidationTab.tsx), [PullRequestTab.tsx](file:///Users/pranav1718/Big%20One/pranav/SecureCode-AI/frontend/src/components/workspace/tabs/PullRequestTab.tsx), [Review.tsx](file:///Users/pranav1718/Big%20One/pranav/SecureCode-AI/frontend/src/pages/Review.tsx)):** Canonical provider/model resolution, strict schema diagnostics, zero fake fallback patches, isolated temporary worktree patch validation (`git apply --check`, `py_compile`, diff-scoped `bandit`, `.semgrep.yml`-gated `semgrep`, `pytest` when tests exist), `VERIFIED` guard on PR creation, and backend-driven `stage_timestamps`/`current_file` UI sync.
 
-## 4. Live Execution & Verification Evidence (Non-Mocked Unless Noted)
-- **OpenRouter Key & Model Probes:**
-  - `GET https://openrouter.ai/api/v1/auth/key` -> `200 OK` (`is_free_tier: true`).
-  - `POST https://openrouter.ai/api/v1/chat/completions` with `openai/gpt-4o-mini` (`max_tokens=64`) -> `HTTP 200 OK`.
-  - `POST https://openrouter.ai/api/v1/chat/completions` with `nvidia/nemotron-3.5-super-vl:free` -> `HTTP 200 OK`; full batch scan test (`task-1901`) parsed all 11 findings (`SecurityAnalysisResult`, `completion_tokens=5503`).
-- **Live Browser Customer Journey (Headless Chromium CDP on `http://127.0.0.1:3000`, `scanId: 8975893e-827e-4f6c-89ec-25cfa0c695`):**
-  - Static scan preserved **5 deterministic findings** cleanly; when OpenRouter's free model intermittently returned malformed JSON on that scan batch (`ai_status=DEGRADED`), UI showed honest `Partial Success (Static Findings Preserved)` banner (`hasPartialBanner: true`, `hasFailedBanner: false`) instead of hiding AI failure. (Prior live scan `867ff09a-3eab-40b2-9bb0-f22a5d0927c7` also proved full `COMPLETED`/`COMPLETED` AI enrichment with 8 persisted vulnerabilities and 5,223 tokens.)
-  - **Live OpenRouter Patch Generation (`Patch ID: 81bae56ed2ef49418dccef4267e16519`, `POST /api/v1/patches/generate/` -> `201 Created`, 36,253 ms, `4,054` completion tokens, model `nvidia/nemotron-3.5-super-vl:free`):**
-    ```diff
-    diff --git a/app.py b/app.py
-    --- a/app.py
-    +++ b/app.py
-    @@ -8,5 +8,5 @@ def get_user(username: str):
-         conn = sqlite3.connect(":memory:")
-         cur = conn.cursor()
-    -    query = f"SELECT id, email FROM users WHERE username = '{username}'"
-    -    cur.execute(query)
-    +    query = "SELECT id, email FROM users WHERE username = ?"
-    +    cur.execute(query, (username,))
-         return cur.fetchall()
-    ```
-  - **Real Isolated Worktree Validation & Re-run (`VerificationRun` DB rows + `validation.checks`):**
-    - `Patch Applicability`: `git apply --check && git apply` -> `PASSED (exit 0, 51 ms, git_clone)`
-    - `Syntax Compilation`: `python3 -m py_compile app.py` -> `PASSED (exit 0, 66 ms)`
-    - `Bandit Security Scan`: `bandit -q -f json app.py` -> `PASSED (exit 0, 183 ms, pre_issues=6, post_issues=5, touched_line_issues=0)`
-    - `Semgrep SAST Scan`: `NOT_RUN` (`No local Semgrep ruleset (.semgrep.yml) configured`)
-    - `Targeted Test Suite`: `NOT_RUN` (`No repository test files present to execute`)
-    - Both initial generation and clicking `Re-run Validation` in UI persisted `VerificationRun` (`SYNTAX_CHECK`, `BANDIT`, exit `0`) and rendered `Patch Verified Safe` + `Not Run` badges truthfully.
-  - **Pull Request Creation Attempt:** Cloned `http://127.0.0.1:9418/local-qa/vuln-test-repo.git`, created branch `securecode/fix-8975893e-e7a0c03f`, applied unified diff cleanly, created commit `06df9b5`, then failed honestly on read-only HTTP `git push` -> UI showed `"Git Operation Failed"` with `"Back to Patch"` + `"Retry Request"` and zero fake PR URLs (`pull_request_url=None`).
-  - **Reload & Console:** Zero browser console errors (`CONSOLE ERRORS: []`); page reload preserved `VULNERABILITY EXPLORER`, selected finding, and `Patch Ready`.
+## 4. Independent Phase & Scenario Verification Results
+- **Phase 1 (Git Clone):** Cloned `vuln-test-repo.git` (`exit_code=0`, `branch=main`, `commit_sha=2b27e57`, `file_count=4`, `120ms`).
+- **Phase 2 (File Tree Discovery):** Tested binary `.py`, symlink `/etc/passwd`, `120KB` `.js` -> `supported_files=3`, `skipped_binary=1`, `skipped_symlinks=1`, `skipped_oversized=1`, `skipped_extension=1`. Zero-supported-files repo transitioned cleanly to `FAILED` (`ai_status=SKIPPED`).
+- **Phase 3 (Static Scanning — 6 Scenarios):**
+  - Vulnerable Python + malformed `broken.py` + `.tsx` + `50KB` minified `.js`: completed in `0.191s` (`python_ast_and_rules`: 3ms, `bandit`: 187ms, `semgrep`: `SKIPPED`; caught `broken.py` syntax error while preserving its secret finding).
+  - 200-file repository: scanned 200/200 files in `0.241s` (and 120-file orchestrated scan in Django test).
+  - Subprocess timeout test (`sleep 30`, timeout `1s`): killed cleanly via `killpg` in `1,008ms` (`timed_out=True`, `exit_code=-1`).
+  - Stale `STATIC_SCANNING` (30%) worker heartbeat test: recovered deterministically to `FAILED` (`100%`).
 
-## 5. Automated Suite Results (Run After Final Code Edit)
-- **Django Check & Migrations:** `python3 backend/manage.py check && python3 backend/manage.py makemigrations --check --dry-run` -> `0` issues, `No changes detected`.
-- **Backend Suite (`accounts core`):** **67/67 passed** in `5.869s` (`0` failures, `0` skipped — includes mocked HTTP 401/402/403/404/408/429/503, missing key, malformed/unapplicable/empty diff, isolated worktree, and GitHub PR 401/403 failure tests).
-- **Frontend Tests:** `node --test tests/authValidation.test.mjs tests/scanLifecycle.test.mjs tests/patchWorkflow.test.mjs` -> **17/17 passed** (`0` failures).
-- **Frontend Production Build:** `npm run build` (`tsc && vite build`) -> **passed cleanly** (`✓ built in 4.59s`).
+## 5. Full Live End-to-End Browser & Celery Evidence
+- **OpenRouter Probes:** `GET /auth/key` (`200 OK`, `is_free_tier: true`), `openai/gpt-4o-mini` (`max_tokens=64` -> `200 OK`; `2048` -> `402`), `nvidia/nemotron-3.5-super-vl:free` (`200 OK`, `5503` completion tokens parsed 11 findings live).
+- **Live Browser E2E Scan (`39949f12-5b26-4c78-b433-8655b3a58fd7` via Chromium CDP + Daphne + Celery `--pool=solo`):**
+  - Live progress screenshot (`live_or_scanning_progress.png` from prior run `c1cd418a`) confirmed real stage transitions (`Cloning Repository 254ms`, `Analyzing File Tree 10ms`), `Scanning 3/3 discovered files...`, `1.0 f/s`, `65%`, `7` live static findings, zero `"Waiting for files..."` stall.
+  - Final scan `39949f12`: `CLONING` (`230ms`) -> `ANALYZING` (`8ms`) -> `STATIC_SCANNING` (`240ms`, AST+Bandit persisted **7** findings) -> `AI_ANALYSIS` (`33,698ms`, free Nemotron emitted non-hex UUID `'d4e5f6a7-b8c9-0123-defg-456789012345'` caught honestly as `MALFORMED_RESPONSE` -> `PARTIAL_SUCCESS`/`DEGRADED` retaining all 7 deterministic findings; prior scan `867ff09a` also completed full `COMPLETED`/`COMPLETED` with 8 findings and 5,223 tokens).
+  - **Live AI Patch (`aa230be03cb344eaa91a82f7a2f5c534`, `POST /api/v1/patches/generate/` -> `201`):** Produced valid `sqlite3` `?` parameterized diff updating both `query` and `cur.execute(query, (username,))`.
+  - **Isolated Worktree Validation + Re-run:** `Patch.status = VERIFIED`, branch `securecode/fix-39949f12-9dd35577`, commit `af2f05a` (`git apply`, `py_compile`, `bandit` `exit 0`; `semgrep` & `pytest` strictly `NOT_RUN`), `VerificationRun` rows persisted cleanly.
+  - **PR Attempt & Reload Persistence:** Real read-only HTTP push error surfaced without fabricating a PR URL; `Back to Patch` worked; page reload preserved explorer, selection, and `Patch Ready`; browser `CONSOLE ERRORS: []`.
 
-## 6. Remaining External Blockers
-1. **OpenRouter Account Paid Credits:** Supplied `OPENROUTER_API_KEY` (`is_free_tier: true`) cannot run 2048+ token calls against paid models (`openai/gpt-4o-mini`) until credits are funded; local `.env` uses `$0` free-tier `nvidia/nemotron-3.5-super-vl:free` (which also occasionally exhibits upstream response-format variability on multi-file batches).
-2. **GitHub Token (`GITHUB_TOKEN`):** Local `.env` `GITHUB_TOKEN` returns `401 Bad credentials` against `https://api.github.com/user`; live remote GitHub repository branching/PR creation requires replacing `.env` `GITHUB_TOKEN` with a valid PAT having `repo` / `pull_requests` permissions against a real GitHub test repository.
+## 6. Final Automated Verification Counts (After All Edits)
+- `python3 backend/manage.py check && python3 backend/manage.py makemigrations --check --dry-run`: `0` issues, `No changes detected`.
+- `python3 backend/manage.py test accounts core -v 2`: **71/71 passed** (`0` failures, `0` skipped).
+- `node --test tests/authValidation.test.mjs tests/scanLifecycle.test.mjs tests/patchWorkflow.test.mjs`: **17/17 passed** (`0` failures).
+- `npm run build` (`tsc && vite build`): **passed** (`✓ built in 4.57s`).
+
+## 7. Remaining External Blockers
+1. **OpenRouter Credits:** Local `.env` key is `is_free_tier: true`; paid models such as `openai/gpt-4o-mini` require OpenRouter account credits for 2048+ token calls.
+2. **GitHub Token:** Local `.env` `GITHUB_TOKEN` returns `401 Bad credentials` on `https://api.github.com/user`; opening a real remote GitHub PR requires a valid PAT with `repo`/`pull_requests` scopes and a GitHub repository remote.

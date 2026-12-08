@@ -26,10 +26,21 @@ const STAGE_ALIASES: Record<string, string> = {
   'Cancelled': 'Cleaning Up',
 };
 
+const STAGE_LABEL_TO_KEY: Record<string, string> = {
+  'Cloning Repository': 'CLONING',
+  'Analyzing File Tree': 'ANALYZING',
+  'Static Security Scanning': 'STATIC_SCANNING',
+  'Findings Aggregation': 'FINDINGS_AGGREGATION',
+  'Building Workflow Plan': 'WORKFLOW_PLANNING',
+  'AI Analysis': 'AI_ANALYSIS',
+  'Cleaning Up': 'FINALIZING',
+};
+
 interface StageTimelineProps {
   currentStage: string;
   status: string;
   aiStatus?: string;
+  stageTimestamps?: Record<string, { label?: string; started_at?: string; completed_at?: string; duration_ms?: number; status?: string }>;
   errorMessage?: string | null;
 }
 
@@ -37,6 +48,7 @@ export const StageTimeline: React.FC<StageTimelineProps> = ({
   currentStage,
   status,
   aiStatus,
+  stageTimestamps,
   errorMessage,
 }) => {
   const normalizedStage = STAGE_ALIASES[currentStage] || currentStage;
@@ -61,19 +73,26 @@ export const StageTimeline: React.FC<StageTimelineProps> = ({
 
       <div className="flex-1 overflow-y-auto space-y-4 pr-2 custom-scrollbar font-mono text-xs">
         {STAGE_ORDER.map((stage, index) => {
+          const tsKey = STAGE_LABEL_TO_KEY[stage];
+          const tsEntry = tsKey && stageTimestamps ? stageTimestamps[tsKey] : undefined;
           const isCleanupAfterTerminal = isTerminalFailure && stage === 'Cleaning Up';
           const isDegradedAI =
             stage === 'AI Analysis' &&
             (status === 'PARTIAL_SUCCESS' || aiStatus === 'DEGRADED');
           const isCompleted =
             !isDegradedAI &&
-            (index < currentIndex || isTerminalSuccess || isCleanupAfterTerminal);
+            (Boolean(tsEntry?.completed_at) ||
+              tsEntry?.status === 'COMPLETED' ||
+              index < currentIndex ||
+              isTerminalSuccess ||
+              isCleanupAfterTerminal);
           const isCurrent =
-            index === currentIndex && !isTerminalSuccess && !isCleanupAfterTerminal;
+            index === currentIndex && !isCompleted && !isTerminalSuccess && !isCleanupAfterTerminal;
           const isPending =
-            index > currentIndex && !isTerminalSuccess && !isCleanupAfterTerminal;
+            !isCompleted && !isCurrent && index > currentIndex && !isTerminalSuccess && !isCleanupAfterTerminal;
           const isFailed =
-            isTerminalFailure && index === currentIndex && !isCleanupAfterTerminal;
+            tsEntry?.status === 'FAILED' ||
+            (isTerminalFailure && index === currentIndex && !isCleanupAfterTerminal);
 
           return (
             <motion.div
@@ -98,19 +117,28 @@ export const StageTimeline: React.FC<StageTimelineProps> = ({
                 )}
               </div>
 
-              <div>
-                <div
-                  className={`text-xs font-semibold transition-colors ${
-                    isDegradedAI
-                      ? 'text-[#FBBF24]'
-                      : isCurrent
-                      ? 'text-[#18E6A8]'
-                      : isCompleted
-                      ? 'text-[#F8FAFC]'
-                      : 'text-[#64748B]'
-                  }`}
-                >
-                  {stage}
+              <div className="flex-1 min-w-0">
+                <div className="flex items-center justify-between gap-2">
+                  <div
+                    className={`text-xs font-semibold transition-colors ${
+                      isDegradedAI
+                        ? 'text-[#FBBF24]'
+                        : isCurrent
+                        ? 'text-[#18E6A8]'
+                        : isCompleted
+                        ? 'text-[#F8FAFC]'
+                        : 'text-[#64748B]'
+                    }`}
+                  >
+                    {stage}
+                  </div>
+                  {typeof tsEntry?.duration_ms === 'number' && (
+                    <span className="text-[10px] text-[#64748B] font-mono">
+                      {tsEntry.duration_ms >= 1000
+                        ? `${(tsEntry.duration_ms / 1000).toFixed(1)}s`
+                        : `${tsEntry.duration_ms}ms`}
+                    </span>
+                  )}
                 </div>
 
                 {isCurrent && !isFailed && (

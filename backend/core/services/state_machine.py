@@ -46,7 +46,7 @@ STAGE_BASE_PROGRESS = {
     "QUEUED": 0.0,
     "CLONING": 5.0,
     "ANALYZING": 15.0,
-    "STATIC_SCANNING": 40.0,
+    "STATIC_SCANNING": 30.0,
     "FINDINGS_AGGREGATION": 60.0,
     "WORKFLOW_PLANNING": 65.0,
     "AI_ANALYSIS": 65.0,
@@ -93,9 +93,14 @@ def compute_progress_pct(
             ratio = 0.0
         # 65% -> 95% across bounded AI batches
         return round(65.0 + (ratio * 30.0), 1)
-    if stage == "STATIC_SCANNING" and sub_fraction is not None:
-        ratio = max(0.0, min(1.0, sub_fraction))
-        return round(25.0 + (ratio * 30.0), 1)
+    if stage == "STATIC_SCANNING":
+        if total_files > 0:
+            ratio = max(0.0, min(1.0, processed_files / float(total_files)))
+        elif sub_fraction is not None:
+            ratio = max(0.0, min(1.0, sub_fraction))
+        else:
+            ratio = 0.0
+        return round(30.0 + (ratio * 25.0), 1)
     return float(STAGE_BASE_PROGRESS.get(stage, 0.0))
 
 
@@ -393,3 +398,55 @@ class ScanLifecycleManager:
             status="IN_PROGRESS",
             current_stage="AI_ANALYSIS",
         ).update(**update_kwargs)
+
+    def update_static_heartbeat(
+        self,
+        *,
+        processed_files: int,
+        total_files: int,
+        current_file: Optional[str] = None,
+    ) -> None:
+        """Persist per-file static scan progress, active file, and heartbeat timestamp."""
+        from core.models import Scan
+
+        pct = compute_progress_pct("STATIC_SCANNING", processed_files, total_files)
+        with transaction.atomic():
+            scan = Scan.objects.select_for_update().filter(id=self.scan_id).first()
+            if not scan or scan.status != "IN_PROGRESS" or scan.current_stage != "STATIC_SCANNING":
+                return
+            meta = dict(scan.analysis_metadata or {})
+            meta["current_file"] = current_file
+            scan.processed_files = processed_files
+            if total_files > 0:
+                scan.total_files = total_files
+            scan.progress_pct = max(float(scan.progress_pct or 0.0), pct)
+            scan.last_heartbeat_at = timezone.now()
+            scan.analysis_metadata = meta
+            scan.save(
+                update_fields=[
+                    "processed_files",
+                    "total_files",
+                    "progress_pct",
+                    "last_heartbeat_at",
+                    "analysis_metadata",
+                    "updated_at",
+                ]
+            )
+
+        if self.notifier and current_file:
+            self.notifier.publish_progress(
+                self.scan_id,
+                "Static Security Scanning",
+                int(round(pct)),
+                details={
+                    "type": "progress",
+                    "file": current_file,
+                    "scanner": "Static Security Scanning",
+                    "current_stage": "STATIC_SCANNING",
+                    "stage": "Static Security Scanning",
+                    "progress": {
+                        "processed_files": processed_files,
+                        "total_files": total_files,
+                    },
+                },
+            )

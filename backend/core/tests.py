@@ -1239,3 +1239,148 @@ class DefectRegressionTestCase(TestCase):
                     GitHubApiService.create_pull_request(verified_patch, logging.getLogger("test"))
                 self.assertEqual(ctx403.exception.error_code, "GITHUB_PERMISSION_DENIED")
 
+
+class ForensicPhasePipelineTestCase(TestCase):
+    """Independent & orchestrated tests for Phases 1-4 (cloning, discovery, static scan, aggregation)."""
+
+    def setUp(self):
+        from accounts.models import Organization
+
+        self.org = Organization.objects.create(name="Forensic Org")
+        self.user = User.objects.create_user(
+            email="forensic@example.com",
+            password="testpassword123",
+            organization=self.org,
+        )
+        self.repo = Repository.objects.create(
+            organization=self.org,
+            name="forensic-repo",
+            full_name="org/forensic-repo",
+            clone_url="https://github.com/org/forensic-repo.git",
+            default_branch="main",
+        )
+
+    def _run_orchestrator_with_repo_builder(self, populate_fn, ai_findings=None):
+        import os
+        from types import SimpleNamespace
+        from ai.agents.state import WorkflowMetadata, WorkflowState
+        from core.services.orchestrator import ScanOrchestrationService
+        from core.services.scanner import FileScannerService
+
+        scan = Scan.objects.create(repository=self.repo, triggered_by=self.user, status="QUEUED", current_stage="QUEUED")
+
+        class LocalCopyVCS:
+            def clone(self, _url, dest, branch=None):
+                os.makedirs(dest, exist_ok=True)
+                populate_fn(dest)
+                return {"url": _url, "checked_out_branch": branch or "main", "exit_code": 0, "file_count": 1, "dir_count": 0, "duration_ms": 2}
+
+        class MockNotifier:
+            def publish_progress(self, *args, **kwargs):
+                pass
+            def publish_vulnerability(self, *args, **kwargs):
+                pass
+
+        class StubAI:
+            def run_scan(self, state: WorkflowState):
+                return WorkflowState(
+                    repository_id=state.repository_id,
+                    scan_id=state.scan_id,
+                    repository_url=state.repository_url,
+                    local_repo_path=state.local_repo_path,
+                    branch=state.branch,
+                    file_tree=state.file_tree,
+                    findings=list(state.findings) + list(ai_findings or []),
+                    errors=[],
+                    metadata=WorkflowMetadata(provider="openrouter", model_version="nvidia/nemotron-3.5-super-vl:free", ai_batches_completed=1),
+                )
+
+        svc = ScanOrchestrationService(LocalCopyVCS(), MockNotifier(), FileScannerService(), StubAI())
+        svc.execute_scan(str(scan.id))
+        scan.refresh_from_db()
+        return scan
+
+    def test_zero_supported_files_fails_explicitly_without_hanging(self):
+        import os
+
+        def _populate(dest):
+            with open(os.path.join(dest, "logo.png"), "wb") as f:
+                f.write(b"\x89PNG\r\n\x1a\n")
+            with open(os.path.join(dest, "package-lock.json"), "w") as f:
+                f.write("{}")
+
+        scan = self._run_orchestrator_with_repo_builder(_populate)
+        self.assertEqual(scan.status, "FAILED")
+        self.assertEqual(scan.ai_status, "SKIPPED")
+        self.assertIn("zero supported source files", scan.error_message.lower())
+        self.assertEqual(scan.total_files, 0)
+
+    def test_malformed_and_multi_extension_and_bandit_telemetry_persist_and_reconcile(self):
+        import os
+
+        def _populate(dest):
+            with open(os.path.join(dest, "app.py"), "w") as f:
+                f.write('import sqlite3\ndef q(u):\n    sql = f"SELECT * FROM t WHERE id={u}"\n    return sql\n')
+            with open(os.path.join(dest, "broken.py"), "w") as f:
+                f.write('def broken(:\n    API_KEY = "sk-test-1234567890abcdef123456"\n')
+            with open(os.path.join(dest, "view.tsx"), "w") as f:
+                f.write("export const V = ({h}: any) => <div dangerouslySetInnerHTML={{__html: h}} />;\n")
+            with open(os.path.join(dest, "binary.py"), "wb") as f:
+                f.write(b"\x00binary_payload")
+            os.symlink("/etc/passwd", os.path.join(dest, "sym.py"))
+
+        scan = self._run_orchestrator_with_repo_builder(_populate)
+        self.assertEqual(scan.status, "COMPLETED")
+        self.assertEqual(scan.total_files, 3)
+        self.assertEqual(scan.processed_files, 3)
+        self.assertGreaterEqual(scan.total_vulnerabilities, 3)
+        self.assertEqual(scan.total_vulnerabilities, Vulnerability.objects.filter(scan=scan).count())
+        meta = scan.analysis_metadata
+        self.assertIn("broken.py", meta["malformed_files"])
+        self.assertEqual(meta["file_discovery"]["skipped_binary"], 1)
+        self.assertEqual(meta["file_discovery"]["skipped_symlinks"], 1)
+        scanners = {s["scanner"]: s for s in meta["static_scanners"]}
+        self.assertEqual(scanners["python_ast_and_rules"]["status"], "COMPLETED")
+        self.assertEqual(scanners["bandit"]["status"], "COMPLETED")
+
+    def test_large_repo_and_subprocess_timeout_cleanup(self):
+        import os
+        import sys
+        import tempfile
+        from ai.security.detectors import _run_bounded_scanner_subprocess
+
+        def _populate_120(dest):
+            for i in range(120):
+                with open(os.path.join(dest, f"mod_{i}.py"), "w") as f:
+                    f.write(f"def fn_{i}(x):\n    return x + {i}\n")
+
+        scan = self._run_orchestrator_with_repo_builder(_populate_120)
+        self.assertEqual(scan.status, "COMPLETED")
+        self.assertEqual(scan.total_files, 120)
+        self.assertEqual(scan.processed_files, 120)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            res = _run_bounded_scanner_subprocess([sys.executable, "-c", "import time; time.sleep(20)"], cwd=tmp, timeout=1)
+            self.assertTrue(res["timed_out"])
+            self.assertEqual(res["exit_code"], -1)
+
+    def test_stale_scan_stuck_at_static_30_recovers_truthfully(self):
+        from datetime import timedelta
+        from django.utils import timezone
+        from core.services.orchestrator import ScanOrchestrationService
+
+        stale = Scan.objects.create(
+            repository=self.repo,
+            triggered_by=self.user,
+            status="IN_PROGRESS",
+            current_stage="STATIC_SCANNING",
+            stage_label="Static Security Scanning",
+            progress_pct=30.0,
+            last_heartbeat_at=timezone.now() - timedelta(seconds=120),
+        )
+        recovered = ScanOrchestrationService.recover_stale_scan(stale)
+        self.assertEqual(recovered.status, "FAILED")
+        self.assertEqual(recovered.progress_pct, 100.0)
+        self.assertIn("heartbeat timed out", recovered.error_message.lower())
+
+
