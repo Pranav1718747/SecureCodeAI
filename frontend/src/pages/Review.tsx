@@ -297,16 +297,6 @@ const WorkspaceLayout = ({ scanId }: { scanId: string }) => {
         </div>
       )}
 
-      {scan.status === 'PARTIAL_SUCCESS' && (
-        <div className="px-6 py-3 bg-[#FBBF24]/10 border-b border-[#FBBF24]/30 flex items-center gap-3 text-xs font-mono text-[#FBBF24]">
-          <AlertCircle className="h-4 w-4 flex-shrink-0" />
-          <span>
-            <strong>Partial Success (Static Findings Preserved):</strong>{' '}
-            {redactSecrets(scan.error_message || scan.ai_error) || 'AI analysis was degraded; deterministic static findings remain available below.'}
-          </span>
-        </div>
-      )}
-
       {scan.status === 'CANCELLED' && (
         <div className="px-6 py-3 bg-slate-800/80 border-b border-white/10 flex items-center gap-3 text-xs font-mono text-[#94A3B8]">
           <AlertCircle className="h-4 w-4 flex-shrink-0" />
