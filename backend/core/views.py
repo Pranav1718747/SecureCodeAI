@@ -460,6 +460,7 @@ class PatchViewSet(viewsets.ModelViewSet):
                 if not e.retryable
                 else status.HTTP_502_BAD_GATEWAY
             )
+            details = getattr(e, "details", None) or {}
             return Response({
                 "success": False,
                 "error": str(e),
@@ -468,6 +469,12 @@ class PatchViewSet(viewsets.ModelViewSet):
                 "reason": str(e),
                 "retryable": e.retryable,
                 "provider": e.provider,
+                "agent": details.get("agent"),
+                "model_id": details.get("model_id"),
+                "required_output_tokens": details.get("required_output_tokens"),
+                "available_output_tokens": details.get("available_output_tokens"),
+                "limit_source": details.get("limit_source"),
+                "remedy_hint": details.get("remedy_hint"),
             }, status=http_status)
         except Exception as e:
             return Response({

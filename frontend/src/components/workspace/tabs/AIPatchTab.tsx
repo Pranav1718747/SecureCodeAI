@@ -156,7 +156,7 @@ const AIPatchTabContent = ({
     const errorRetryable = errorObj?.retryable !== false;
     const errorTitle =
       errorCode === 'INSUFFICIENT_QUOTA'
-        ? 'AI Provider Quota Exhausted'
+        ? 'AI Provider Quota Insufficient'
         : errorCode === 'INVALID_API_KEY'
         ? 'Invalid AI Provider API Key'
         : errorCode === 'ACCESS_DENIED'
@@ -177,7 +177,30 @@ const AIPatchTabContent = ({
         <div className="max-w-md w-full bg-[#F05B68]/10 border border-[#F05B68]/20 rounded-2xl p-8 text-center shadow-[0_8px_32px_rgba(0,0,0,0.36)]">
           <AlertTriangle className="h-12 w-12 text-[#F05B68] mx-auto mb-4" />
           <h2 className="text-base font-bold text-[#F05B68] mb-2">{errorTitle}</h2>
-          <p className="text-xs text-[#F05B68]/80 mb-6 leading-relaxed">{errorString}</p>
+          <p className="text-xs text-[#F05B68]/80 mb-4 leading-relaxed">{errorString}</p>
+          {errorCode === 'INSUFFICIENT_QUOTA' && (
+            <div className="mb-6 rounded-xl border border-[#F05B68]/25 bg-[#070B16]/70 p-4 text-left font-mono text-[11px] text-[#E2E8F0] space-y-1.5">
+              {errorObj?.agent && (
+                <div><span className="text-[#94A3B8]">Agent:</span> {errorObj.agent}</div>
+              )}
+              {errorObj?.model_id && (
+                <div><span className="text-[#94A3B8]">Model:</span> {errorObj.model_id}</div>
+              )}
+              {errorObj?.required_output_tokens != null && (
+                <div><span className="text-[#94A3B8]">Required Output Budget:</span> {errorObj.required_output_tokens} tokens</div>
+              )}
+              {errorObj?.available_output_tokens != null && (
+                <div><span className="text-[#94A3B8]">Available Output Budget:</span> {errorObj.available_output_tokens} tokens</div>
+              )}
+              <div>
+                <span className="text-[#94A3B8]">Category:</span> {errorCode}
+                {errorObj?.limit_source ? ` (${errorObj.limit_source})` : ''}
+              </div>
+              {errorObj?.remedy_hint && (
+                <div className="pt-1 text-[#FBBF24] font-sans text-xs">{errorObj.remedy_hint}</div>
+              )}
+            </div>
+          )}
           {errorRetryable && (
             <div className="flex gap-4 justify-center">
               <button

@@ -120,9 +120,14 @@ def _extract_provider_error_details(exc: Exception) -> dict[str, Any]:
     provider_type = str(err_obj.get("type") or "")
     provider_code = str(err_obj.get("code") or "")
     provider_msg = redact_secrets(str(err_obj.get("message") or str(exc)))
+    err_metadata = err_obj.get("metadata") if isinstance(err_obj.get("metadata"), dict) else {}
+    limit_source = str(err_metadata.get("limit_source") or "")
+    limit_reason = str(err_metadata.get("reason") or "")
+    remedy_hint = str(err_metadata.get("remedy_hint") or "")
 
     headers = getattr(exc, "headers", None) or (getattr(resp, "headers", None) if resp is not None else None) or {}
     request_id = headers.get("x-request-id") or headers.get("X-Request-Id") or headers.get("groq-request-id")
+    retry_after = headers.get("retry-after") or headers.get("Retry-After")
     req = getattr(exc, "request", None) or (getattr(resp, "request", None) if resp is not None else None)
     endpoint = str(getattr(req, "url", "") or "")
 
@@ -133,6 +138,10 @@ def _extract_provider_error_details(exc: Exception) -> dict[str, Any]:
         "provider_message": provider_msg,
         "endpoint": endpoint,
         "provider_request_id": str(request_id) if request_id else None,
+        "limit_source": limit_source or None,
+        "limit_reason": limit_reason or None,
+        "remedy_hint": remedy_hint or None,
+        "retry_after": str(retry_after) if retry_after else None,
     }
 
 
@@ -146,7 +155,10 @@ def _is_retryable(exc: Exception) -> bool:
         return False
 
     status_code = _extract_status_code(exc)
-    if status_code in (400, 401, 402, 403, 404, 413):
+    if status_code == 402:
+        details = _extract_provider_error_details(exc)
+        return details.get("limit_source") == "openrouter_in_flight_budget"
+    if status_code in (400, 401, 403, 404, 413):
         return False
     if _is_quota_message(str(exc)) or _is_context_overflow_message(str(exc)):
         return False
@@ -303,40 +315,12 @@ class _OpenRouterChatCompletionsClient:
         )
 
 
-def resolve_llm_provider(has_openrouter_client: bool = False, has_groq_client: bool = False) -> str:
-    """Resolve active LLM provider deterministically without silent cross-provider fallback."""
-    if has_openrouter_client:
-        return "openrouter"
-    if has_groq_client:
-        return "groq"
-    explicit = os.environ.get("LLM_PROVIDER", "").strip().lower()
-    if explicit:
-        if explicit not in ("openrouter", "groq"):
-            raise ValueError(f"Unsupported LLM_PROVIDER '{explicit}'. Expected 'openrouter' or 'groq'.")
-        return explicit
-    if os.environ.get("OPENROUTER_API_KEY", "").strip():
-        return "openrouter"
-    if os.environ.get("GROQ_API_KEY", "").strip():
-        return "groq"
-    return "openrouter"
-
-
-def resolve_llm_model(provider: str) -> str:
-    """Resolve canonical model ID for the given provider from environment configuration."""
-    if provider == "openrouter":
-        return (
-            os.environ.get("OPENROUTER_MODEL", "").strip()
-            or os.environ.get("OPENROUTER_MODEL_ID", "").strip()
-            or os.environ.get("LLM_MODEL_ID", "").strip()
-            or "openai/gpt-4o-mini"
-        )
-    if provider == "groq":
-        return (
-            os.environ.get("GROQ_MODEL", "").strip()
-            or os.environ.get("LLM_MODEL_ID", "").strip()
-            or DEFAULT_GROQ_MODEL
-        )
-    raise ValueError(f"Unsupported provider '{provider}' for model resolution.")
+from ai.agents.budget import (
+    evaluate_token_budget,
+    resolve_agent_config,
+    resolve_llm_model,
+    resolve_llm_provider,
+)
 
 
 class BaseAgent(ABC):
@@ -351,23 +335,31 @@ class BaseAgent(ABC):
         timeout: float = None,
     ) -> None:
         self._explicit_model_id = model_id
+        self._default_max_tokens = max_tokens
         self.region_name = region_name or os.environ.get("AWS_REGION_NAME", "us-east-1")
         self.temperature = temperature
-        env_max_tokens = os.environ.get("LLM_MAX_TOKENS", "").strip()
-        self.max_tokens = int(env_max_tokens) if env_max_tokens else max_tokens
+        self._groq_client: Any = None
+        self._openrouter_client: Any = None
+        cfg = resolve_agent_config(
+            self.__class__.__name__,
+            explicit_model_id=model_id,
+            default_max_tokens=max_tokens,
+        )
+        self.max_tokens = cfg.max_output_tokens
         self.timeout = float(
             timeout if timeout is not None else os.environ.get("LLM_REQUEST_TIMEOUT_SECONDS", "25.0")
         )
-        self._groq_client: Any = None
-        self._openrouter_client: Any = None
 
     @property
     def provider(self) -> str:
         """Resolve active LLM provider with OpenRouter as primary default."""
-        return resolve_llm_provider(
+        return resolve_agent_config(
+            self.__class__.__name__,
+            explicit_model_id=self._explicit_model_id,
+            default_max_tokens=self._default_max_tokens,
             has_openrouter_client=self._openrouter_client is not None,
             has_groq_client=self._groq_client is not None,
-        )
+        ).provider
 
     @property
     def model_id(self) -> str:
@@ -472,11 +464,32 @@ class BaseAgent(ABC):
                     timeout_seconds=self.timeout,
                     status="IN_PROGRESS",
                 )
-                effective_max_tokens = (
-                    max(self.max_tokens, 16384)
-                    if active_provider == "openrouter" and active_model.endswith(":free")
-                    else self.max_tokens
-                )
+                effective_max_tokens = self.max_tokens
+                if active_provider == "openrouter":
+                    budget = evaluate_token_budget(
+                        provider=active_provider,
+                        model_id=active_model,
+                        prompt_text=enriched_prompt,
+                        requested_max_tokens=self.max_tokens,
+                    )
+                    if budget.decision == "INSUFFICIENT_QUOTA":
+                        raise AgentInvocationError(
+                            agent_name=self.__class__.__name__,
+                            model_id=active_model,
+                            message=budget.reason,
+                            error_code="INSUFFICIENT_QUOTA",
+                            attempts=attempt,
+                            is_retryable_failure=False,
+                            details={
+                                "agent": self.__class__.__name__,
+                                "model_id": active_model,
+                                "required_output_tokens": budget.requested_max_tokens,
+                                "available_output_tokens": budget.available_output_tokens,
+                                "limit_source": budget.limit_source,
+                                "remedy_hint": budget.remedy_hint,
+                            },
+                        )
+                    effective_max_tokens = budget.effective_max_tokens
                 response = self.client.chat.completions.create(
                     model=active_model,
                     messages=[{"role": "user", "content": enriched_prompt}],
